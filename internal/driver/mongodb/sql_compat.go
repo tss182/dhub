@@ -101,6 +101,10 @@ func parseOrderByClause(orderBy string) bson.D {
 
 func (m *MongoDBDriver) executePseudoSQL(ctx context.Context, dbName string, req driver.QueryRequest, start time.Time) (*driver.QueryResult, error) {
 	sqlStr := strings.TrimSpace(req.SQL)
+	upperSQL := strings.ToUpper(sqlStr)
+	if strings.Contains(upperSQL, " JOIN ") || strings.Contains(upperSQL, " GROUP BY ") || strings.Contains(upperSQL, " HAVING ") {
+		return nil, fmt.Errorf("MongoDB pseudo-SQL does not support JOIN, GROUP BY, or HAVING; use MQL aggregate pipeline ($lookup / $group) instead")
+	}
 	matches := mongoSQLSelectRegex.FindStringSubmatch(sqlStr)
 	if len(matches) == 0 {
 		return nil, fmt.Errorf("unsupported MongoDB query: use MQL (e.g. db.collection.find({})) or SELECT ... FROM collection")

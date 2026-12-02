@@ -706,14 +706,21 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 		}()
 	}
 
-	trimmedUpper := strings.ToUpper(strings.TrimSpace(req.SQL))
-	if strings.HasPrefix(trimmedUpper, "EXPLAIN ") && !strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN") {
-		innerSQL := strings.TrimRight(strings.TrimSpace(req.SQL)[len("EXPLAIN "):], ";")
-		if _, eErr := conn.ExecContext(ctx, "EXPLAIN PLAN FOR "+innerSQL); eErr != nil {
+	cleanExplain := strings.TrimSpace(driver.StripLeadingComments(req.SQL))
+	trimmedUpper := strings.ToUpper(cleanExplain)
+	var explainInner string
+	if strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN FOR ") || strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN FOR\t") || strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN FOR\n") {
+		explainInner = strings.TrimRight(strings.TrimSpace(cleanExplain[len("EXPLAIN PLAN FOR"):]), ";")
+	} else if (strings.HasPrefix(trimmedUpper, "EXPLAIN ") || strings.HasPrefix(trimmedUpper, "EXPLAIN\t") || strings.HasPrefix(trimmedUpper, "EXPLAIN\n")) && !strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN") {
+		explainInner = strings.TrimRight(strings.TrimSpace(cleanExplain[len("EXPLAIN"):]), ";")
+	}
+	if explainInner != "" {
+		if _, eErr := conn.ExecContext(ctx, "EXPLAIN PLAN FOR "+explainInner); eErr != nil {
 			return nil, fmt.Errorf("EXPLAIN PLAN failed: %w", eErr)
 		}
 		explainReq := req
 		explainReq.SQL = "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())"
+		explainReq.Offset = 0
 		res, err := driver.ExecuteStatementsWithDialect(ctx, conn, explainReq, "oracle")
 		if res != nil && sessionReset {
 			res.SessionReset = true

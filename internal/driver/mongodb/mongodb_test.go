@@ -1,6 +1,7 @@
 package mongodb
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -274,6 +275,18 @@ func TestMongoReadOnlyBypassVectors(t *testing.T) {
 	} {
 		if driver.IsReadOnlySafeMongoQuery(stmt) {
 			t.Errorf("expected IsReadOnlySafeMongoQuery to block %q", stmt)
+		}
+	}
+}
+
+func TestMongoPseudoSQLRejectsJoinAndGroupBy(t *testing.T) {
+	drv := &MongoDBDriver{defaultDB: "test"}
+	for _, q := range []string{
+		"SELECT * FROM users JOIN orders ON users.id = orders.uid",
+		"SELECT dept, COUNT(*) FROM users GROUP BY dept",
+	} {
+		if _, err := drv.executePseudoSQL(context.Background(), "test", driver.QueryRequest{SQL: q}, time.Now()); err == nil {
+			t.Errorf("expected executePseudoSQL to reject %q", q)
 		}
 	}
 }
