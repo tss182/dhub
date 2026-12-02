@@ -1873,7 +1873,8 @@ function generateCreateTableSql({
       if (col.lengthOrValues.trim()) {
         colType += `(${col.lengthOrValues.trim()})`;
       }
-      if (!col.isNotNull && !col.isPrimaryKey && !/^Nullable\(/i.test(colType) && !/^LowCardinality\(Nullable\(/i.test(colType)) {
+      const nonNullableComposite = /^(Array|Map|Tuple|Nested|JSON|Object|Dynamic|Variant|AggregateFunction|SimpleAggregateFunction)\b/i.test(colType);
+      if (!col.isNotNull && !col.isPrimaryKey && !nonNullableComposite && !/^Nullable\(/i.test(colType) && !/^LowCardinality\(Nullable\(/i.test(colType)) {
         if (/^LowCardinality\(/i.test(colType)) {
           colType = `LowCardinality(Nullable(${colType.slice('LowCardinality('.length, -1)}))`;
         } else {

@@ -41,7 +41,31 @@ export function formatSqlLiteral(val: any, dataType?: string, driver?: string): 
     return val ? 'TRUE' : 'FALSE';
   }
   const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
-  if ((driver || '').toLowerCase() === 'clickhouse') {
+  const drv = (driver || '').toLowerCase();
+  if (drv === 'mysql' || drv === 'mariadb') {
+    if (
+      /\b(binary|varbinary|blob|tinyblob|mediumblob|longblob|bit)\b/.test(rawType) &&
+      /^0x[0-9a-f]+$/i.test(str.trim())
+    ) {
+      return str.trim();
+    }
+    return `'${str.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  }
+  if (drv === 'oracle') {
+    const trimmed = str.trim();
+    if (rawType === 'date' && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+      return `TO_DATE('${trimmed}', 'YYYY-MM-DD HH24:MI:SS')`;
+    }
+    if (rawType.includes('timestamp') && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/.test(trimmed)) {
+      const normalized = trimmed.replace('T', ' ');
+      if (/[+-]\d{2}:\d{2}$|Z$/i.test(normalized)) {
+        const tzNorm = normalized.replace(/Z$/i, '+00:00');
+        return `TO_TIMESTAMP_TZ('${tzNorm}', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')`;
+      }
+      return `TO_TIMESTAMP('${normalized}', 'YYYY-MM-DD HH24:MI:SS.FF')`;
+    }
+  }
+  if (drv === 'clickhouse') {
     return `'${str.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
   }
   return `'${str.replace(/'/g, "''")}'`;

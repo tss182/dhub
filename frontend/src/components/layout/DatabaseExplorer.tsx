@@ -135,6 +135,7 @@ interface DatabaseExplorerProps {
 }
 
 const qMy = (name: string) => quoteSqlIdentifier('mysql', name);
+const qMs = (name: string) => quoteSqlIdentifier('mssql', name);
 
 // Reads the routine kind from the structured field, falling back to the legacy "[PROCEDURE] text"
 // comment that older drivers send. Returns '' when the kind is unknown.
@@ -1826,7 +1827,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     if (conn.driver === 'mysql' || conn.driver === 'mariadb') {
       sql = `CREATE DATABASE ${qMy(dbName)} CHARACTER SET ${createDbModal.charset || 'utf8mb4'} COLLATE ${createDbModal.collation || 'utf8mb4_unicode_ci'};`;
     } else if (conn.driver === 'mssql') {
-      sql = `CREATE DATABASE [${dbName}];`;
+      sql = `CREATE DATABASE ${qMs(dbName)};`;
     } else if (conn.driver === 'mongodb') {
       sql = `db.createCollection("init");`;
     } else if (conn.driver === 'clickhouse') {
@@ -2231,7 +2232,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
         connectionId: conn.id,
         database: 'master',
         schema: 'dbo',
-        content: `-- Rename Database in SQL Server: ${dbName}\nALTER DATABASE [${dbName}] MODIFY NAME = [${dbName}_renamed];\n`,
+        content: `-- Rename Database in SQL Server: ${dbName}\nALTER DATABASE ${qMs(dbName)} MODIFY NAME = ${qMs(`${dbName}_renamed`)};\n`,
       });
     } else {
       alertInfo('SQLite databases are local files and do not support database modification queries.', 'SQLite Information');
@@ -2261,7 +2262,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       (conn.driver === 'mysql' || conn.driver === 'mariadb' || conn.driver === 'clickhouse')
         ? `DROP DATABASE ${qMy(dbName)};`
         : conn.driver === 'mssql'
-        ? `DROP DATABASE [${dbName}];`
+        ? `DROP DATABASE ${qMs(dbName)};`
         : conn.driver === 'mongodb'
         ? `db.dropDatabase();`
         : `DROP DATABASE "${dbName}";`;
@@ -2390,7 +2391,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     } else if (conn.driver === 'mysql' || conn.driver === 'mariadb' || conn.driver === 'clickhouse') {
       sql = `DROP ${keyword} ${qMy(obj.name)};`;
     } else if (conn.driver === 'mssql') {
-      sql = `DROP ${keyword} [${schema}].[${obj.name}];`;
+      sql = `DROP ${keyword} ${qMs(schema)}.${qMs(obj.name)};`;
     } else if (conn.driver === 'mongodb') {
       sql = `db.${obj.name}.drop();`;
     } else if (conn.driver === 'postgres') {
@@ -2482,7 +2483,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       sql = `TRUNCATE TABLE "${sch}"."${obj.name}" RESTART IDENTITY;`;
     } else if (conn.driver === 'mssql') {
       const sch = schema || 'dbo';
-      sql = `TRUNCATE TABLE [${sch}].[${obj.name}];`;
+      sql = `TRUNCATE TABLE ${qMs(sch)}.${qMs(obj.name)};`;
     } else if (conn.driver === 'sqlite') {
       sql = `DELETE FROM "${obj.name}"; DELETE FROM sqlite_sequence WHERE name = '${obj.name}';`;
     } else if (conn.driver === 'mongodb') {
@@ -2695,7 +2696,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       } else if (conn.driver === 'postgres') {
         content += `-- 1. View sequence state:\nSELECT * FROM "${schema}"."${seqName}";\n\n-- 2. Get next value:\n-- SELECT nextval('"${schema}"."${seqName}"');\n`;
       } else if (conn.driver === 'mssql') {
-        content += `-- 1. View sequence metadata:\nSELECT * FROM sys.sequences WHERE name = '${seqName}';\n\n-- 2. Get next value:\n-- SELECT NEXT VALUE FOR [${schema}].[${seqName}];\n`;
+        content += `-- 1. View sequence metadata:\nSELECT * FROM sys.sequences WHERE name = '${seqName.replace(/'/g, "''")}';\n\n-- 2. Get next value:\n-- SELECT NEXT VALUE FOR ${qMs(schema)}.${qMs(seqName)};\n`;
       } else {
         content += `-- Sequence inspection for ${conn.driver}\nSELECT '${seqName}';\n`;
       }
@@ -2738,7 +2739,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     } else if (conn.driver === 'postgres') {
       sql = `DROP SEQUENCE IF EXISTS "${schema}"."${seqName}";`;
     } else if (conn.driver === 'mssql') {
-      sql = `DROP SEQUENCE IF EXISTS [${schema}].[${seqName}];`;
+      sql = `DROP SEQUENCE IF EXISTS ${qMs(schema)}.${qMs(seqName)};`;
     } else {
       return;
     }
@@ -2866,7 +2867,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       if (conn.driver === 'postgres') {
         content += `-- 1. View definition source:\nSELECT pg_get_functiondef(p.oid)\nFROM pg_proc p\nJOIN pg_namespace n ON n.oid = p.pronamespace\nWHERE n.nspname = '${schema}' AND p.proname = '${routineName}';\n\n-- 2. Execute / Call routine:\n-- SELECT "${schema}"."${routineName}"();\n`;
       } else if (conn.driver === 'mssql') {
-        content += `-- 1. View definition source:\nSELECT OBJECT_DEFINITION(OBJECT_ID('[${schema}].[${routineName}]'));\n\n-- 2. Execute routine:\n-- EXEC [${schema}].[${routineName}];\n`;
+        content += `-- 1. View definition source:\nSELECT OBJECT_DEFINITION(OBJECT_ID(N'${qMs(schema)}.${qMs(routineName)}'.replace(/'/g, "''")));\n\n-- 2. Execute routine:\n-- EXEC ${qMs(schema)}.${qMs(routineName)};\n`;
       } else {
         content += `-- SQLite does not support stored procedures or routines.\n`;
       }
@@ -2908,7 +2909,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       } else if (conn.driver === 'mysql' || conn.driver === 'mariadb') {
         content += `-- 1. View trigger definition:\nSHOW CREATE TRIGGER ${qMy(db)}.${qMy(triggerName)};\n`;
       } else if (conn.driver === 'mssql') {
-        content += `-- 1. View trigger definition:\nSELECT OBJECT_DEFINITION(OBJECT_ID('[${schema}].[${triggerName}]'));\n`;
+        content += `-- 1. View trigger definition:\nSELECT OBJECT_DEFINITION(OBJECT_ID(N'${`${qMs(schema)}.${qMs(triggerName)}`.replace(/'/g, "''")}'));\n`;
       } else {
         content += `-- 1. View trigger definition in SQLite:\nSELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = '${triggerName}';\n`;
       }
@@ -2960,7 +2961,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
         sql = `DROP PROCEDURE IF EXISTS ${qMy(db)}.${qMy(routineName)}; DROP FUNCTION IF EXISTS ${qMy(db)}.${qMy(routineName)};`;
       }
     } else if (conn.driver === 'mssql') {
-      sql = `DROP PROCEDURE IF EXISTS [${schema}].[${routineName}]; DROP FUNCTION IF EXISTS [${schema}].[${routineName}];`;
+      sql = `DROP PROCEDURE IF EXISTS ${qMs(schema)}.${qMs(routineName)}; DROP FUNCTION IF EXISTS ${qMs(schema)}.${qMs(routineName)};`;
     } else if (conn.driver === 'postgres') {
       sql = `DROP ROUTINE IF EXISTS "${schema}"."${routineName}";`;
     } else {
@@ -3018,7 +3019,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     if (conn.driver === 'mysql' || conn.driver === 'mariadb') {
       sql = `DROP TRIGGER IF EXISTS ${qMy(db)}.${qMy(triggerName)};`;
     } else if (conn.driver === 'mssql') {
-      sql = `DROP TRIGGER IF EXISTS [${schema}].[${triggerName}];`;
+      sql = `DROP TRIGGER IF EXISTS ${qMs(schema)}.${qMs(triggerName)};`;
     } else if (conn.driver === 'postgres') {
       if (parentTable) {
         sql = `DROP TRIGGER IF EXISTS "${triggerName}" ON "${schema}"."${parentTable}";`;
@@ -3095,7 +3096,7 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
     } else if (isES) {
       content = `-- Elasticsearch Query Console\n-- Run REST commands (GET /_cat/indices, POST /index/_search) or SQL (SELECT * FROM "index" LIMIT 50)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\n${tableName ? `POST /${tableName}/_search\n{\n  "query": {\n    "match_all": {}\n  },\n  "size": 50\n}` : `GET /_cat/indices?format=json`}\n`;
     } else if (tableName) {
-      const quoted = (conn?.driver === 'mysql' || conn?.driver === 'mariadb' || conn?.driver === 'clickhouse') ? `${qMy(tableName)}` : conn?.driver === 'mssql' ? `[${tableName}]` : `"${tableName}"`;
+      const quoted = (conn?.driver === 'mysql' || conn?.driver === 'mariadb' || conn?.driver === 'clickhouse') ? `${qMy(tableName)}` : conn?.driver === 'mssql' ? `${qMs(tableName)}` : `"${tableName}"`;
       content += conn?.driver === 'mssql' ? `SELECT TOP 100 * FROM ${quoted};\n` : conn?.driver === 'oracle' ? `SELECT * FROM ${quoted} FETCH FIRST 100 ROWS ONLY;\n` : `SELECT * FROM ${quoted} LIMIT 100;\n`;
     } else {
       content += conn?.driver === 'oracle' ? `SELECT 1 FROM DUAL;\n` : `SELECT 1;\n`;
