@@ -301,7 +301,9 @@ type collectionInfoResp struct {
 			} `json:"params"`
 		} `json:"config"`
 		PayloadSchema map[string]struct {
-			DataType string `json:"data_type"`
+			DataType string         `json:"data_type"`
+			Points   int64          `json:"points,omitempty"`
+			Params   map[string]any `json:"params,omitempty"`
 		} `json:"payload_schema"`
 	} `json:"result"`
 }
@@ -551,11 +553,33 @@ func (q *QdrantDriver) GetTableStructure(ctx context.Context, database, schema, 
 	}
 	sort.Strings(payloadNames)
 	for _, pn := range payloadNames {
+		var comment string
+		if ps, indexed := info.Result.PayloadSchema[pn]; indexed {
+			var tags []string
+			if v, ok := ps.Params["is_tenant"].(bool); ok && v {
+				tags = append(tags, "is_tenant")
+			}
+			if v, ok := ps.Params["is_principal"].(bool); ok && v {
+				tags = append(tags, "is_principal")
+			}
+			if v, ok := ps.Params["on_disk"].(bool); ok && v {
+				tags = append(tags, "on_disk")
+			}
+			if tok, ok := ps.Params["tokenizer"].(string); ok && tok != "" {
+				tags = append(tags, "tokenizer="+tok)
+			}
+			if len(tags) > 0 {
+				comment = "indexed (" + strings.Join(tags, ", ") + ")"
+			} else {
+				comment = "indexed"
+			}
+		}
 		structure.Columns = append(structure.Columns, driver.ColumnMeta{
 			Name:       pn,
 			DataType:   payloadTypes[pn],
 			RawType:    rawTypeFromJSONType(payloadTypes[pn]),
 			IsNullable: true,
+			Comment:    comment,
 		})
 	}
 
@@ -1641,6 +1665,12 @@ func (q *QdrantDriver) executeSingle(ctx context.Context, req driver.QueryReques
 	}
 
 	// 3. Pseudo-SQL SELECT ... FROM <collection>
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(rawSQL)), "SELECT") {
+		upperRaw := strings.ToUpper(rawSQL)
+		if strings.Contains(upperRaw, " JOIN ") || strings.Contains(upperRaw, " GROUP BY ") || strings.Contains(upperRaw, " HAVING ") {
+			return nil, fmt.Errorf("Qdrant pseudo-SQL does not support JOIN, GROUP BY, or HAVING; use Qdrant REST Query API (/points/query/groups) instead")
+		}
+	}
 	if match := sqlSelectRegex.FindStringSubmatch(rawSQL); len(match) > 2 {
 		coll := stripIdentQuotes(match[2])
 		selectedCols, withPayload, withVector := parseSelectProjection(match[1])
@@ -2183,10 +2213,38 @@ func buildPointForInsert(changes map[string]any) map[string]any {
 			}
 			vecMap[strings.TrimPrefix(k, "vector.")] = parseVectorValue(v)
 		} else {
-			payload[k] = parsePayloadValue(v)
+			setNestedPayloadPath(payload, k, parsePayloadValue(v))
 		}
 	}
 	return pt
+}
+
+func setNestedPayloadPath(payload map[string]any, key string, val any) {
+	if !strings.Contains(key, ".") {
+		payload[key] = val
+		return
+	}
+	parts := strings.Split(key, ".")
+	cur := payload
+	for i := 0; i < len(parts)-1; i++ {
+		seg := parts[i]
+		if seg == "" {
+			payload[key] = val
+			return
+		}
+		next, ok := cur[seg].(map[string]any)
+		if !ok {
+			next = make(map[string]any)
+			cur[seg] = next
+		}
+		cur = next
+	}
+	last := parts[len(parts)-1]
+	if last == "" {
+		payload[key] = val
+		return
+	}
+	cur[last] = val
 }
 
 func (q *QdrantDriver) GenerateDMLPreview(database, schema, table string, changes []driver.RowChange) ([]string, error) {
@@ -2228,7 +2286,7 @@ func (q *QdrantDriver) GenerateDMLPreview(database, schema, table string, change
 				} else if v == nil {
 					deleteKeys = append(deleteKeys, k)
 				} else {
-					payload[k] = parsePayloadValue(v)
+					setNestedPayloadPath(payload, k, parsePayloadValue(v))
 				}
 			}
 			if len(payload) > 0 {
@@ -2356,7 +2414,7 @@ func (q *QdrantDriver) ApplyChanges(ctx context.Context, database, schema, table
 				} else if v == nil {
 					deleteKeys = append(deleteKeys, k)
 				} else {
-					payload[k] = parsePayloadValue(v)
+					setNestedPayloadPath(payload, k, parsePayloadValue(v))
 				}
 			}
 

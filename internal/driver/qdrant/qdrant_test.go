@@ -597,3 +597,29 @@ func TestQdrantSnapshotNotSwallowed_Uint64_And_WhereEnhancements(t *testing.T) {
 		t.Fatalf("expected /points/vectors/delete call, got %q, err=%v", deletedVecPath, err)
 	}
 }
+
+func TestQdrantNestedPayloadAndReadOnly(t *testing.T) {
+	payload := make(map[string]any)
+	setNestedPayloadPath(payload, "meta.author.name", "alice")
+	setNestedPayloadPath(payload, "title", "hello")
+	meta, ok := payload["meta"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested meta map, got %#v", payload)
+	}
+	author, ok := meta["author"].(map[string]any)
+	if !ok || author["name"] != "alice" {
+		t.Fatalf("expected nested author.name=alice, got %#v", meta)
+	}
+	if payload["title"] != "hello" {
+		t.Fatalf("expected title=hello, got %#v", payload["title"])
+	}
+
+	drv, err := NewQdrantDriver("http://127.0.0.1:6333", "", nil)
+	if err != nil {
+		t.Fatalf("NewQdrantDriver: %v", err)
+	}
+	drv.SetReadOnly(true)
+	if _, err := drv.ApplyChanges(context.Background(), "default", "default", "docs", []driver.RowChange{{Type: "delete", PrimaryKey: map[string]any{"id": 1}}}); err == nil {
+		t.Fatalf("expected ApplyChanges to fail when readOnly=true")
+	}
+}

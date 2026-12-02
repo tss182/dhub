@@ -47,6 +47,7 @@ import { MongoCreateCollectionModal } from './MongoCreateCollectionModal';
 import { MongoCollectionModal } from './MongoCollectionModal';
 
 const qMy = (name: string) => quoteSqlIdentifier('mysql', name);
+const qMs = (name: string) => quoteSqlIdentifier('mssql', name);
 
 // Column lists of a foreign key. A composite key read from the server keeps all its columns until the
 // user changes the first column or its reference, at which point it becomes a single-column key.
@@ -618,9 +619,9 @@ function generateTriggerDDL({
       : 'EXECUTE FUNCTION trigger_function()';
     return `CREATE TRIGGER "${trgName}" ${timing} ${event} ON ${schemaPrefix}"${tableName}"\nFOR EACH ROW\n${actionBody};`;
   } else if (driver === 'mssql') {
-    const schemaPrefix = targetSchema ? `[${targetSchema}].` : '';
+    const schemaPrefix = targetSchema ? `${qMs(targetSchema)}.` : '';
     const actionBody = body || 'BEGIN\n  SET NOCOUNT ON;\nEND';
-    return `CREATE TRIGGER ${schemaPrefix}[${trgName}] ON ${schemaPrefix}[${tableName}]\n${timing} ${event}\nAS\n${actionBody};`;
+    return `CREATE TRIGGER ${schemaPrefix}${qMs(trgName)} ON ${schemaPrefix}${qMs(tableName)}\n${timing} ${event}\nAS\n${actionBody};`;
   } else {
     // SQLite
     const actionBody = body
@@ -1229,15 +1230,15 @@ function generateAlterSql({
       statements.push(`ALTER TABLE ${tableTarget} RENAME TO "${cleanTable}";`);
     }
   } else if (driver === 'mssql') {
-    const schemaPrefix = targetSchema ? `[${targetSchema}].` : '';
-    const mssqlTarget = `${schemaPrefix}[${initialTableName}]`;
+    const schemaPrefix = targetSchema ? `${qMs(targetSchema)}.` : '';
+    const mssqlTarget = `${schemaPrefix}${qMs(initialTableName)}`;
 
     originalColumns.forEach((orig) => {
       const stillExists = validNewCols.some(
         (c) => c.originalName === orig.name || c.name.trim().toLowerCase() === orig.name.toLowerCase()
       );
       if (!stillExists) {
-        statements.push(`ALTER TABLE ${mssqlTarget} DROP COLUMN [${orig.name}];`);
+        statements.push(`ALTER TABLE ${mssqlTarget} DROP COLUMN ${qMs(orig.name)};`);
       }
     });
 
@@ -1251,12 +1252,14 @@ function generateAlterSql({
       const nullClause = col.isNotNull || col.isPrimaryKey ? 'NOT NULL' : 'NULL';
 
       if (!origMatch) {
-        let defClause = `[${colName}] ${colType} ${nullClause}`;
+        let defClause = `${qMs(colName)} ${colType} ${nullClause}`;
         if (col.defaultValue.trim()) defClause += ` DEFAULT ${col.defaultValue.trim()}`;
         statements.push(`ALTER TABLE ${mssqlTarget} ADD ${defClause};`);
       } else {
         if (origMatch.name !== colName) {
-          const objPath = targetSchema ? `${targetSchema}.${initialTableName}.${origMatch.name}` : `${initialTableName}.${origMatch.name}`;
+          const objPath = targetSchema
+            ? `${qMs(targetSchema)}.${qMs(initialTableName)}.${qMs(origMatch.name)}`
+            : `${qMs(initialTableName)}.${qMs(origMatch.name)}`;
           statements.push(`EXEC sp_rename '${objPath.replace(/'/g, "''")}', '${colName.replace(/'/g, "''")}', 'COLUMN';`);
         }
         const origParsed = parseColumnType(origMatch.dataType);
@@ -1265,7 +1268,7 @@ function generateAlterSql({
           origParsed.lengthOrValues !== col.lengthOrValues.trim();
         const nullChanged = origMatch.isNullable === col.isNotNull;
         if (typeChanged || nullChanged) {
-          statements.push(`ALTER TABLE ${mssqlTarget} ALTER COLUMN [${colName}] ${colType} ${nullClause};`);
+          statements.push(`ALTER TABLE ${mssqlTarget} ALTER COLUMN ${qMs(colName)} ${colType} ${nullClause};`);
         }
       }
     });
@@ -1277,13 +1280,13 @@ function generateAlterSql({
       if (!origIdxMatch) {
         const idxName = idx.name.trim() || `idx_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
         const uniqueKw = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
-        const cols = validCols.map((c) => `[${c.name.trim()}] ${c.order}`).join(', ');
-        statements.push(`CREATE ${uniqueKw}INDEX [${idxName}] ON ${mssqlTarget} (${cols});`);
+        const cols = validCols.map((c) => `${qMs(c.name.trim())} ${c.order}`).join(', ');
+        statements.push(`CREATE ${uniqueKw}INDEX ${qMs(idxName)} ON ${mssqlTarget} (${cols});`);
       }
     });
 
     if (cleanTable !== initialTableName) {
-      const oldPath = targetSchema ? `${targetSchema}.${initialTableName}` : initialTableName;
+      const oldPath = targetSchema ? `${qMs(targetSchema)}.${qMs(initialTableName)}` : qMs(initialTableName);
       statements.push(`EXEC sp_rename '${oldPath.replace(/'/g, "''")}', '${cleanTable.replace(/'/g, "''")}';`);
     }
   } else if (driver === 'oracle') {
@@ -1735,12 +1738,12 @@ function generateCreateTableSql({
 
     return statements.join('\n\n');
   } else if (driver === 'mssql') {
-    const schemaPrefix = targetSchema ? `[${targetSchema}].` : '';
+    const schemaPrefix = targetSchema ? `${qMs(targetSchema)}.` : '';
     columns.forEach((col) => {
       const cName = col.name.trim();
       if (!cName) return;
 
-      let colDef = `  [${cName}] ${col.dataType.toUpperCase()}`;
+      let colDef = `  ${qMs(cName)} ${col.dataType.toUpperCase()}`;
       if (col.lengthOrValues.trim()) {
         colDef += `(${col.lengthOrValues.trim()})`;
       }
@@ -1766,11 +1769,11 @@ function generateCreateTableSql({
     });
 
     if (pkCols.length > 0) {
-      lines.push(`  PRIMARY KEY (${pkCols.map((c) => `[${c.name.trim()}]`).join(', ')})`);
+      lines.push(`  PRIMARY KEY (${pkCols.map((c) => qMs(c.name.trim())).join(', ')})`);
     }
 
     const statements: string[] = [];
-    statements.push(`CREATE TABLE ${schemaPrefix}[${cleanTable}] (\n${lines.join(',\n')}\n);`);
+    statements.push(`CREATE TABLE ${schemaPrefix}${qMs(cleanTable)} (\n${lines.join(',\n')}\n);`);
 
     indexes.forEach((idx) => {
       const validCols = idx.columns.filter((c) => c.name.trim() && validColNames.includes(c.name.trim()));
@@ -1778,7 +1781,7 @@ function generateCreateTableSql({
 
       const colParts = validCols
         .map((c) => {
-          let part = `[${c.name.trim()}]`;
+          let part = qMs(c.name.trim());
           if (c.order === 'DESC') part += ' DESC';
           return part;
         })
@@ -1788,7 +1791,7 @@ function generateCreateTableSql({
       const idxName = idx.name.trim() || `${autoPrefix}_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
       const isUnique = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
 
-      statements.push(`CREATE ${isUnique}INDEX [${idxName}] ON ${schemaPrefix}[${cleanTable}] (${colParts});`);
+      statements.push(`CREATE ${isUnique}INDEX ${qMs(idxName)} ON ${schemaPrefix}${qMs(cleanTable)} (${colParts});`);
     });
 
     return statements.join('\n\n');

@@ -135,6 +135,9 @@ func (s *SchemaService) CompareTableData(req DataDiffRequest) (*DataDiffResult, 
 	if c, cErr := s.store.GetConnection(ctx, req.DstConnID); cErr == nil && c != nil {
 		dstDriverType = c.Driver
 	}
+	if strings.EqualFold(srcDriverType, "redis") || strings.EqualFold(dstDriverType, "redis") {
+		return nil, fmt.Errorf("data diff is not supported for Redis key-value connections")
+	}
 
 	var srcStruct, dstStruct *driver.TableStructure
 	var srcStructErr, dstStructErr error

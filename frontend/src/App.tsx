@@ -1659,7 +1659,17 @@ export function App() {
           selectProjection = nonVecCols.join(', ');
         }
       }
-      const sql = `SELECT ${selectProjection} FROM ${fullTablePath}${combinedWhere}${orderByClause};`;
+      let sql = `SELECT ${selectProjection} FROM ${fullTablePath}${combinedWhere}${orderByClause};`;
+      if (effectiveDriver === 'mongodb' && cleanCustom.startsWith('{')) {
+        const sortObj: Record<string, 1 | -1> = {};
+        if (sortConfigs && sortConfigs.length > 0) {
+          for (const sc of sortConfigs) {
+            sortObj[sc.column] = sc.direction.toLowerCase() === 'desc' ? -1 : 1;
+          }
+        }
+        const sortSuffix = Object.keys(sortObj).length > 0 ? `.sort(${JSON.stringify(sortObj)})` : '';
+        sql = `db.getCollection(${JSON.stringify(tab.table)}).find(${cleanCustom})${sortSuffix};`;
+      }
 
       const execId = 'exec-tab-' + Date.now();
       const res = await QueryService.ExecuteQuery({
