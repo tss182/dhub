@@ -60,9 +60,15 @@ SetCompressor /SOLID lzma
 # Finish Page Customization (Launch app option!)
 !define MUI_FINISHPAGE_TITLE "${INFO_PRODUCTNAME} Installation Complete"
 !define MUI_FINISHPAGE_TEXT "${INFO_PRODUCTNAME} has been successfully installed on your computer.$\r$\n$\r$\nClick Finish to close Setup."
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXECUTABLE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchApp"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${INFO_PRODUCTNAME}"
 !define MUI_FINISHPAGE_RUN_CHECKED
+
+Function LaunchApp
+    SetOutPath "$INSTDIR"
+    ExecShell "" "$INSTDIR\${PRODUCT_EXECUTABLE}" "" SW_SHOWNORMAL
+FunctionEnd
 
 # Uninstaller Pages Customization
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "Setup will uninstall ${INFO_PRODUCTNAME} from your computer."

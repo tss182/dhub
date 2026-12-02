@@ -9,18 +9,13 @@ interface DHubLogoProps {
   bgCutoutColor?: string;
 }
 
-const OUTER_D_PATH =
-  'M 188 272 A 96 96 0 0 1 284 176 L 508 176 A 336 336 0 0 1 508 848 L 284 848 A 96 96 0 0 1 188 752 Z';
-const INNER_D_PATH =
-  'M 292 332 A 52 52 0 0 1 344 280 L 508 280 A 232 232 0 0 1 508 744 L 344 744 A 52 52 0 0 1 292 692 Z';
 const CYLINDER_MIDDLE_PATH =
-  'M 378 444 A 6 6 0 0 1 390 444 A 110 32 0 0 0 610 444 A 6 6 0 0 1 622 444 L 622 504 A 122 44 0 0 1 378 504 Z';
+  'M 354 338 A 8 8 0 0 1 370 338 A 142 40 0 0 0 654 338 A 8 8 0 0 1 670 338 L 670 416 A 158 54 0 0 1 354 416 Z';
 const CYLINDER_BOTTOM_PATH =
-  'M 378 538 A 6 6 0 0 1 390 538 A 110 32 0 0 0 610 538 A 6 6 0 0 1 622 538 L 622 598 A 122 44 0 0 1 378 598 Z';
+  'M 354 458 A 8 8 0 0 1 370 458 A 142 40 0 0 0 654 458 A 8 8 0 0 1 670 458 L 670 536 A 158 54 0 0 1 354 536 Z';
 
 /**
- * DHubLogo - Smooth Modern Concentric Double-D & Layered Database Icon
- * Tangent-continuous geometry with pure positive-space 3-tier database stack.
+ * DHubLogo - PiHub-inspired Hub Network & Layered Database Icon with DHub Wordmark
  */
 export const DHubLogo: React.FC<DHubLogoProps> = ({
   size = 24,
@@ -33,53 +28,60 @@ export const DHubLogo: React.FC<DHubLogoProps> = ({
   const rawId = useId();
   const uid = `dhub-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const bgGradId = `${uid}-bg`;
-  const glowGradId = `${uid}-glow`;
   const borderGradId = `${uid}-border`;
   const markGradId = `${uid}-mark`;
 
   const showBadge = variant === 'badge' || variant === 'full' || variant === 'compact';
 
-  const renderLogoMark = (paint: string) => (
+  const renderLogoMark = (paint: string, nodeColor: string) => (
     <g>
-      {/* Outer D */}
-      <path
-        d={OUTER_D_PATH}
-        fill="none"
-        stroke={paint}
-        strokeWidth="44"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+      {/* Hub Network Radiating Lines & Nodes */}
+      <g stroke={nodeColor} strokeOpacity="0.24" strokeWidth="8" strokeLinecap="round">
+        <line x1="392" y1="286" x2="331" y2="233" />
+        <line x1="342" y1="364" x2="253" y2="323" />
+        <line x1="322" y1="490" x2="204" y2="490" />
+        <line x1="632" y1="286" x2="693" y2="233" />
+        <line x1="682" y1="364" x2="771" y2="323" />
+        <line x1="702" y1="490" x2="820" y2="490" />
+        <line x1="512" y1="758" x2="512" y2="826" />
+      </g>
+      <g fill={nodeColor}>
+        <circle cx="314" cy="218" r="22" fillOpacity="0.18" />
+        <circle cx="314" cy="218" r="12" fillOpacity="0.32" />
+        <circle cx="234" cy="314" r="20" fillOpacity="0.18" />
+        <circle cx="234" cy="314" r="11" fillOpacity="0.32" />
+        <circle cx="174" cy="490" r="28" fillOpacity="0.18" />
+        <circle cx="174" cy="490" r="16" fillOpacity="0.34" />
 
-      {/* Inner D */}
-      <path
-        d={INNER_D_PATH}
-        fill="none"
-        stroke={paint}
-        strokeOpacity="0.88"
-        strokeWidth="38"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+        <circle cx="710" cy="218" r="22" fillOpacity="0.18" />
+        <circle cx="710" cy="218" r="12" fillOpacity="0.32" />
+        <circle cx="790" cy="314" r="20" fillOpacity="0.18" />
+        <circle cx="790" cy="314" r="11" fillOpacity="0.32" />
+        <circle cx="850" cy="490" r="28" fillOpacity="0.18" />
+        <circle cx="850" cy="490" r="16" fillOpacity="0.34" />
 
-      {/* 3-Tier Database Cylinder */}
-      <ellipse
-        cx="500"
-        cy="410"
-        rx="122"
-        ry="44"
+        <circle cx="512" cy="856" r="28" fillOpacity="0.18" />
+        <circle cx="512" cy="856" r="16" fillOpacity="0.34" />
+      </g>
+
+      {/* Centered 3-Tier Database Cylinder */}
+      <ellipse cx="512" cy="296" rx="158" ry="54" fill={paint} />
+      <path d={CYLINDER_MIDDLE_PATH} fill={paint} fillOpacity="0.93" />
+      <path d={CYLINDER_BOTTOM_PATH} fill={paint} fillOpacity="0.84" />
+
+      {/* DHub Wordmark */}
+      <text
+        x="512"
+        y="734"
+        textAnchor="middle"
         fill={paint}
-      />
-      <path
-        d={CYLINDER_MIDDLE_PATH}
-        fill={paint}
-        fillOpacity="0.92"
-      />
-      <path
-        d={CYLINDER_BOTTOM_PATH}
-        fill={paint}
-        fillOpacity="0.82"
-      />
+        fontFamily="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+        fontSize="146"
+        fontWeight="800"
+        letterSpacing="4"
+      >
+        DHub
+      </text>
     </g>
   );
 
@@ -94,37 +96,30 @@ export const DHubLogo: React.FC<DHubLogoProps> = ({
     >
       <defs>
         <linearGradient id={bgGradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#1a1d28" />
-          <stop offset="50%" stopColor="#0f1118" />
-          <stop offset="100%" stopColor="#07080c" />
+          <stop offset="0%" stopColor="#2268c5" />
+          <stop offset="100%" stopColor="#1e5db3" />
         </linearGradient>
-        <radialGradient id={glowGradId} cx="22%" cy="18%" r="72%">
-          <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.16" />
-          <stop offset="65%" stopColor="#3b82f6" stopOpacity="0.03" />
-          <stop offset="100%" stopColor="#3b82f6" stopOpacity="0" />
-        </radialGradient>
         <linearGradient id={borderGradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.22" />
-          <stop offset="50%" stopColor="#ffffff" stopOpacity="0.09" />
-          <stop offset="100%" stopColor="#ffffff" stopOpacity="0.04" />
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.18" />
+          <stop offset="50%" stopColor="#ffffff" stopOpacity="0.06" />
+          <stop offset="100%" stopColor="#ffffff" stopOpacity="0.02" />
         </linearGradient>
         <linearGradient
           id={markGradId}
           gradientUnits="userSpaceOnUse"
-          x1="188"
-          y1="176"
-          x2="844"
-          y2="848"
+          x1="300"
+          y1="220"
+          x2="720"
+          y2="760"
         >
           <stop offset="0%" stopColor="#ffffff" />
-          <stop offset="65%" stopColor="#f1f5f9" />
-          <stop offset="100%" stopColor="#cbd5e1" />
+          <stop offset="65%" stopColor="#f8fafc" />
+          <stop offset="100%" stopColor="#e2e8f0" />
         </linearGradient>
       </defs>
 
       {/* Dimensional Squircle Base Frame */}
       <rect x="32" y="32" width="960" height="960" rx="228" fill={`url(#${bgGradId})`} />
-      <rect x="32" y="32" width="960" height="960" rx="228" fill={`url(#${glowGradId})`} />
       <rect
         x="38"
         y="38"
@@ -132,12 +127,12 @@ export const DHubLogo: React.FC<DHubLogoProps> = ({
         height="948"
         rx="222"
         stroke={`url(#${borderGradId})`}
-        strokeWidth="12"
+        strokeWidth="10"
         fill="none"
       />
 
-      {/* Centered Smooth Logo Mark */}
-      {renderLogoMark(`url(#${markGradId})`)}
+      {/* Centered Logo Mark */}
+      {renderLogoMark(`url(#${markGradId})`, '#ffffff')}
     </svg>
   ) : (
     <svg
@@ -148,7 +143,7 @@ export const DHubLogo: React.FC<DHubLogoProps> = ({
       xmlns="http://www.w3.org/2000/svg"
       className={`shrink-0 text-zinc-100 transition-transform duration-200 hover:scale-105 ${animated ? 'animate-pulse' : ''}`}
     >
-      {renderLogoMark('currentColor')}
+      {renderLogoMark('currentColor', 'currentColor')}
     </svg>
   );
 
