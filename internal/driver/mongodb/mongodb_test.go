@@ -258,3 +258,22 @@ func TestGenerateDMLPreview(t *testing.T) {
 		t.Errorf("statement 2 mismatch: %s", stmts[2])
 	}
 }
+
+func TestReadShellStringUnicodeAndHex(t *testing.T) {
+	got, next := readShellString(`"\u0024out \x41 \uD83D\uDE00\b\f"`, 0)
+	want := "$out A 😀\b\f"
+	if got != want {
+		t.Fatalf("readShellString = %q, want %q (next=%d)", got, want, next)
+	}
+}
+
+func TestMongoReadOnlyBypassVectors(t *testing.T) {
+	for _, stmt := range []string{
+		`db.orders.aggregate([{ "\u0024out": "dump" }])`,
+		`db.runCommand({ explain: { findAndModify: "users", remove: true } })`,
+	} {
+		if driver.IsReadOnlySafeMongoQuery(stmt) {
+			t.Errorf("expected IsReadOnlySafeMongoQuery to block %q", stmt)
+		}
+	}
+}

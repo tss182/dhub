@@ -352,6 +352,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleCreateAlias = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const alias = newAliasName.trim();
     if (!alias) return;
     setIsBusyAction(true);
@@ -371,6 +375,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   };
 
   const handleDeleteAlias = async (alias: string) => {
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     setIsBusyAction(true);
     try {
       const body = JSON.stringify({
@@ -388,6 +396,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleRecoverSnapshot = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const loc = recoverUrl.trim();
     if (!loc) return;
     const ok = await confirmDialog({
@@ -501,6 +513,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleUploadSnapshot = async () => {
     if (!connection) return;
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     try {
       const rawChosen = await Dialogs.OpenFile({
         Title: `Upload Local Snapshot to ${collectionName}`,
@@ -531,6 +547,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleRenameAlias = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     if (!renamingAlias || !renamingAlias.newName.trim()) return;
     setIsBusyAction(true);
     try {
@@ -550,6 +570,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleCreateShardKey = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const sk = newShardKey.trim();
     if (!sk) return;
     setIsBusyAction(true);
@@ -567,6 +591,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   };
 
   const handleDeleteShardKey = async (sk: string) => {
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const clean = sk.trim();
     if (!clean) return;
     const ok = await confirmDialog({

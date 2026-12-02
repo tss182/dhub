@@ -29,6 +29,9 @@ func (m *MongoDBDriver) executeShellScript(ctx context.Context, initialDB string
 	var lastRes *driver.QueryResult
 
 	for _, rawStmt := range stmts {
+		if m.readOnly && !driver.IsReadOnlySafeMongoQuery(rawStmt) {
+			return nil, fmt.Errorf("connection is in read-only mode (blocked: %s)", driver.TruncateSQL(rawStmt, 60))
+		}
 		stmtStart := time.Now()
 		parsed, err := parseMongoStatement(rawStmt)
 		if err != nil {

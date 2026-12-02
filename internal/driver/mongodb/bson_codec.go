@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -741,6 +742,36 @@ func readShellString(input string, start int) (string, int) {
 				sb.WriteByte('\r')
 			case 't':
 				sb.WriteByte('\t')
+			case 'b':
+				sb.WriteByte('\b')
+			case 'f':
+				sb.WriteByte('\f')
+			case 'x':
+				if i+3 < n {
+					if v, err := strconv.ParseUint(input[i+2:i+4], 16, 8); err == nil {
+						sb.WriteByte(byte(v))
+						i += 4
+						continue
+					}
+				}
+				sb.WriteByte(next)
+			case 'u':
+				if i+5 < n {
+					if r1, err := strconv.ParseUint(input[i+2:i+6], 16, 16); err == nil {
+						// Handle UTF-16 surrogate pair \uD800..\uDBFF followed by \uDC00..\uDFFF
+						if utf16.IsSurrogate(rune(r1)) && i+11 < n && input[i+6] == '\\' && input[i+7] == 'u' {
+							if r2, err2 := strconv.ParseUint(input[i+8:i+12], 16, 16); err2 == nil {
+								sb.WriteRune(utf16.DecodeRune(rune(r1), rune(r2)))
+								i += 12
+								continue
+							}
+						}
+						sb.WriteRune(rune(r1))
+						i += 6
+						continue
+					}
+				}
+				sb.WriteByte(next)
 			case '\\', '"', '\'':
 				sb.WriteByte(next)
 			default:
