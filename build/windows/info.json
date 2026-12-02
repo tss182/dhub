@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "0.3.19",
-		"product_version": "0.3.19"
+		"file_version": "0.3.20",
+		"product_version": "0.3.20"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "0.3.19",
-			"ProductVersion": "0.3.19",
+			"FileVersion": "0.3.20",
+			"ProductVersion": "0.3.20",
 			"CompanyName": "AskDev",
 			"FileDescription": "Database Management System",
 			"LegalCopyright": "(c) 2026, AskDev",
