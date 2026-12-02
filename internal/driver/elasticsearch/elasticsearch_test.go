@@ -349,3 +349,15 @@ func TestElasticsearchDeepPaginationAndAuthModes(t *testing.T) {
 	}
 }
 
+func TestElasticsearchUnsafePathRejected(t *testing.T) {
+	drv, err := NewElasticsearchDriver("http://127.0.0.1:9200", "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver: %v", err)
+	}
+	for _, p := range []string{"/../_cluster/health", "/idx/%2e%2e/_search", `/idx\foo`} {
+		if _, _, err := drv.doRequest(context.Background(), "GET", p, nil); err == nil {
+			t.Errorf("expected doRequest to reject unsafe path %q", p)
+		}
+	}
+}
+

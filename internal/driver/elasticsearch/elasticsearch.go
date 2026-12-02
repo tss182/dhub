@@ -99,9 +99,28 @@ func decodeJSONUseNumber(data []byte, target any) error {
 	return dec.Decode(target)
 }
 
+func hasUnsafeESPath(rawPath string) bool {
+	if strings.Contains(rawPath, "\\") {
+		return true
+	}
+	clean := strings.SplitN(strings.SplitN(rawPath, "?", 2)[0], "#", 2)[0]
+	for _, seg := range strings.Split(strings.Trim(clean, "/"), "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+		if unesc, err := url.PathUnescape(seg); err == nil && (unesc == "." || unesc == ".." || strings.Contains(unesc, "\\")) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
+	}
+	if hasUnsafeESPath(path) {
+		return nil, 0, fmt.Errorf("unsafe elasticsearch request path %q", path)
 	}
 	ndjson := isNDJSONPath(path)
 

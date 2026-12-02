@@ -48,6 +48,7 @@ import { MongoCollectionModal } from './MongoCollectionModal';
 
 const qMy = (name: string) => quoteSqlIdentifier('mysql', name);
 const qMs = (name: string) => quoteSqlIdentifier('mssql', name);
+const qOr = (name: string) => quoteSqlIdentifier('oracle', name);
 
 // Column lists of a foreign key. A composite key read from the server keeps all its columns until the
 // user changes the first column or its reference, at which point it becomes a single-column key.
@@ -1290,15 +1291,15 @@ function generateAlterSql({
       statements.push(`EXEC sp_rename '${oldPath.replace(/'/g, "''")}', '${cleanTable.replace(/'/g, "''")}';`);
     }
   } else if (driver === 'oracle') {
-    const schemaPrefix = targetSchema ? `"${targetSchema}".` : '';
-    const oracleTarget = `${schemaPrefix}"${initialTableName}"`;
+    const schemaPrefix = targetSchema ? `${qOr(targetSchema)}.` : '';
+    const oracleTarget = `${schemaPrefix}${qOr(initialTableName)}`;
 
     originalColumns.forEach((orig) => {
       const stillExists = validNewCols.some(
         (c) => c.originalName === orig.name || c.name.trim().toLowerCase() === orig.name.toLowerCase()
       );
       if (!stillExists) {
-        statements.push(`ALTER TABLE ${oracleTarget} DROP COLUMN "${orig.name}";`);
+        statements.push(`ALTER TABLE ${oracleTarget} DROP COLUMN ${qOr(orig.name)};`);
       }
     });
 
@@ -1312,13 +1313,13 @@ function generateAlterSql({
       const nullClause = col.isNotNull || col.isPrimaryKey ? ' NOT NULL' : ' NULL';
 
       if (!origMatch) {
-        let defClause = `"${colName}" ${colType}`;
+        let defClause = `${qOr(colName)} ${colType}`;
         if (col.defaultValue.trim()) defClause += ` DEFAULT ${col.defaultValue.trim()}`;
         if (col.isNotNull || col.isPrimaryKey) defClause += ' NOT NULL';
         statements.push(`ALTER TABLE ${oracleTarget} ADD (${defClause});`);
       } else {
         if (origMatch.name !== colName) {
-          statements.push(`ALTER TABLE ${oracleTarget} RENAME COLUMN "${origMatch.name}" TO "${colName}";`);
+          statements.push(`ALTER TABLE ${oracleTarget} RENAME COLUMN ${qOr(origMatch.name)} TO ${qOr(colName)};`);
         }
         const origParsed = parseColumnType(origMatch.dataType);
         const typeChanged =
@@ -1326,7 +1327,7 @@ function generateAlterSql({
           origParsed.lengthOrValues !== col.lengthOrValues.trim();
         const nullChanged = origMatch.isNullable === col.isNotNull;
         if (typeChanged || nullChanged) {
-          statements.push(`ALTER TABLE ${oracleTarget} MODIFY ("${colName}" ${colType}${nullChanged ? nullClause : ''});`);
+          statements.push(`ALTER TABLE ${oracleTarget} MODIFY (${qOr(colName)} ${colType}${nullChanged ? nullClause : ''});`);
         }
       }
     });
@@ -1338,13 +1339,13 @@ function generateAlterSql({
       if (!origIdxMatch) {
         const idxName = idx.name.trim() || `idx_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
         const uniqueKw = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
-        const cols = validCols.map((c) => `"${c.name.trim()}" ${c.order}`).join(', ');
-        statements.push(`CREATE ${uniqueKw}INDEX "${idxName}" ON ${oracleTarget} (${cols});`);
+        const cols = validCols.map((c) => `${qOr(c.name.trim())} ${c.order}`).join(', ');
+        statements.push(`CREATE ${uniqueKw}INDEX ${qOr(idxName)} ON ${oracleTarget} (${cols});`);
       }
     });
 
     if (cleanTable !== initialTableName) {
-      statements.push(`ALTER TABLE ${oracleTarget} RENAME TO "${cleanTable}";`);
+      statements.push(`ALTER TABLE ${oracleTarget} RENAME TO ${qOr(cleanTable)};`);
     }
   } else if (driver === 'clickhouse') {
     const chPrefix = database && database !== 'main' ? `${qMy(database)}.` : '';
@@ -1796,12 +1797,12 @@ function generateCreateTableSql({
 
     return statements.join('\n\n');
   } else if (driver === 'oracle') {
-    const schemaPrefix = targetSchema ? `"${targetSchema}".` : '';
+    const schemaPrefix = targetSchema ? `${qOr(targetSchema)}.` : '';
     columns.forEach((col) => {
       const cName = col.name.trim();
       if (!cName) return;
 
-      let colDef = `  "${cName}" ${col.dataType.toUpperCase()}`;
+      let colDef = `  ${qOr(cName)} ${col.dataType.toUpperCase()}`;
       if (col.lengthOrValues.trim()) {
         colDef += `(${col.lengthOrValues.trim()})`;
       }
@@ -1815,7 +1816,7 @@ function generateCreateTableSql({
         } else if (val.startsWith("'") && val.endsWith("'")) {
           colDef += ` DEFAULT ${val}`;
         } else {
-          colDef += ` DEFAULT '${val}'`;
+          colDef += ` DEFAULT '${val.replace(/'/g, "''")}'`;
         }
       }
       if (col.isNotNull || col.isPrimaryKey) {
@@ -1825,12 +1826,12 @@ function generateCreateTableSql({
     });
 
     if (pkCols.length > 0) {
-      lines.push(`  CONSTRAINT "PK_${cleanTable}" PRIMARY KEY (${pkCols.map((c) => `"${c.name.trim()}"`).join(', ')})`);
+      lines.push(`  CONSTRAINT ${qOr(`PK_${cleanTable}`)} PRIMARY KEY (${pkCols.map((c) => qOr(c.name.trim())).join(', ')})`);
     }
 
     checkConstraints.forEach((chk) => {
       if (!chk.clause.trim()) return;
-      const namePart = chk.name.trim() ? `CONSTRAINT "${chk.name.trim()}" ` : '';
+      const namePart = chk.name.trim() ? `CONSTRAINT ${qOr(chk.name.trim())} ` : '';
       lines.push(`  ${namePart}CHECK (${chk.clause.trim()})`);
     });
 
@@ -1838,21 +1839,21 @@ function generateCreateTableSql({
       if (!fk.columnName.trim() || !fk.refTable.trim() || !fk.refColumn.trim()) return;
       const fkName = fk.name.trim() || `FK_${cleanTable}_${fk.columnName.trim()}`;
       const refTbl = fk.refSchema.trim()
-        ? `"${fk.refSchema.trim()}"."${fk.refTable.trim()}"`
-        : `"${fk.refTable.trim()}"`;
-      let fkDef = `  CONSTRAINT "${fkName}" FOREIGN KEY ("${fk.columnName.trim()}") REFERENCES ${refTbl} ("${fk.refColumn.trim()}")`;
+        ? `${qOr(fk.refSchema.trim())}.${qOr(fk.refTable.trim())}`
+        : qOr(fk.refTable.trim());
+      let fkDef = `  CONSTRAINT ${qOr(fkName)} FOREIGN KEY (${qOr(fk.columnName.trim())}) REFERENCES ${refTbl} (${qOr(fk.refColumn.trim())})`;
       if (fk.onDelete) fkDef += ` ON DELETE ${fk.onDelete}`;
       lines.push(fkDef);
     });
 
     const statements: string[] = [];
-    statements.push(`CREATE TABLE ${schemaPrefix}"${cleanTable}" (\n${lines.join(',\n')}\n);`);
+    statements.push(`CREATE TABLE ${schemaPrefix}${qOr(cleanTable)} (\n${lines.join(',\n')}\n);`);
 
     indexes.forEach((idx) => {
       const validCols = idx.columns.filter((c) => c.name.trim() && validColNames.includes(c.name.trim()));
       if (validCols.length === 0) return;
       const colParts = validCols
-        .map((c) => `"${c.name.trim()}"${c.order === 'DESC' ? ' DESC' : ''}`)
+        .map((c) => `${qOr(c.name.trim())}${c.order === 'DESC' ? ' DESC' : ''}`)
         .join(', ');
       const autoPrefix = idx.type === 'UNIQUE' ? 'uk' : 'idx';
       const idxName = idx.name.trim() || `${autoPrefix}_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
