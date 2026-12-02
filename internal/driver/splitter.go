@@ -1745,7 +1745,8 @@ func SplitRedisStatements(raw string) []string {
 	return stmts
 }
 
-func parseRedisArgsForCheck(cmdStr string) []string {
+// ParseRedisArgs tokenizes a Redis command line, honoring single/double quotes, empty quoted strings, and escapes.
+func ParseRedisArgs(cmdStr string) []string {
 	var args []string
 	var current strings.Builder
 	inQuote := false
@@ -1760,7 +1761,16 @@ func parseRedisArgsForCheck(cmdStr string) []string {
 				inQuote = false
 			} else if r == '\\' && i+1 < len(runes) {
 				i++
-				current.WriteRune(runes[i])
+				switch runes[i] {
+				case 'n':
+					current.WriteByte('\n')
+				case 'r':
+					current.WriteByte('\r')
+				case 't':
+					current.WriteByte('\t')
+				default:
+					current.WriteRune(runes[i])
+				}
 			} else {
 				current.WriteRune(r)
 			}
@@ -1806,7 +1816,7 @@ func IsReadOnlySafeRedisQuery(stmt string) bool {
 		return false
 	}
 
-	args := parseRedisArgsForCheck(clean)
+	args := ParseRedisArgs(clean)
 	if len(args) == 0 {
 		return true
 	}

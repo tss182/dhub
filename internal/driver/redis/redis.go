@@ -939,39 +939,10 @@ func splitRedisStatements(raw string) []string {
 }
 
 func ParseRedisCommandArgs(cmdStr string) []any {
-	var args []any
-	var current strings.Builder
-	inQuote := false
-	var quoteChar rune
-
-	runes := []rune(cmdStr)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if inQuote {
-			if r == quoteChar {
-				inQuote = false
-			} else if r == '\\' && i+1 < len(runes) {
-				i++
-				current.WriteRune(runes[i])
-			} else {
-				current.WriteRune(r)
-			}
-		} else {
-			if r == '"' || r == '\'' {
-				inQuote = true
-				quoteChar = r
-			} else if r == ' ' || r == '\t' {
-				if current.Len() > 0 {
-					args = append(args, current.String())
-					current.Reset()
-				}
-			} else {
-				current.WriteRune(r)
-			}
-		}
-	}
-	if current.Len() > 0 {
-		args = append(args, current.String())
+	rawArgs := driver.ParseRedisArgs(cmdStr)
+	args := make([]any, len(rawArgs))
+	for i, a := range rawArgs {
+		args[i] = a
 	}
 	return args
 }

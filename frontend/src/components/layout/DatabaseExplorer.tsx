@@ -2734,7 +2734,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     if (!ok) return;
 
     let sql = '';
-    if (conn.driver === 'mariadb' || conn.driver === 'mysql') {
+    if (conn.driver === 'mariadb') {
       sql = `DROP SEQUENCE IF EXISTS ${qMy(db)}.${qMy(seqName)};`;
     } else if (conn.driver === 'postgres') {
       sql = `DROP SEQUENCE IF EXISTS "${schema}"."${seqName}";`;
