@@ -73,6 +73,7 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   collectionName,
   onUpdated,
 }) => {
+  const isReadOnly = Boolean(connection?.isReadOnly);
   const [activeTab, setActiveTab] = useState<'indexes' | 'aliases' | 'snapshots' | 'shards' | 'settings' | 'info'>('indexes');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -234,6 +235,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handleCreateIndex = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const field = newFieldName.trim();
     if (!field) return;
     setIsBusyAction(true);
@@ -276,6 +281,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   };
 
   const handleDeleteIndex = async (field: string) => {
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const ok = await confirmDialog({
       title: 'Delete Payload Index',
       message: `Remove payload index on "${field}" in collection "${collectionName}"?`,
@@ -299,6 +308,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   };
 
   const handleCreateSnapshot = async () => {
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     setIsBusyAction(true);
     try {
       await runQdrantRest(`POST /collections/${encodeURIComponent(collectionName)}/snapshots?wait=true`);
@@ -312,6 +325,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
   };
 
   const handleDeleteSnapshot = async (snapName: string) => {
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     const ok = await confirmDialog({
       title: 'Delete Snapshot',
       message: `Delete snapshot "${snapName}" from collection "${collectionName}"?`,
@@ -397,6 +414,10 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
 
   const handlePatchSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) {
+      alertError('Connection is configured as read-only.', 'Read-Only Mode');
+      return;
+    }
     setIsBusyAction(true);
     try {
       const patchBody: Record<string, any> = {};
@@ -591,6 +612,11 @@ export const QdrantCollectionModal: React.FC<QdrantCollectionModalProps> = ({
             {collectionInfo?.status && (
               <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono uppercase border ${statusColor}`}>
                 {collectionInfo.status}
+              </span>
+            )}
+            {isReadOnly && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase border border-amber-500/40 bg-amber-500/15 text-amber-300">
+                Read-Only
               </span>
             )}
           </div>

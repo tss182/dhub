@@ -2393,7 +2393,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     } else if (conn.driver === 'mssql') {
       sql = `DROP ${keyword} ${qMs(schema)}.${qMs(obj.name)};`;
     } else if (conn.driver === 'mongodb') {
-      sql = `db.${obj.name}.drop();`;
+      sql = `db.getCollection(${JSON.stringify(obj.name)}).drop();`;
     } else if (conn.driver === 'postgres') {
       sql = `DROP ${keyword} "${schema}"."${obj.name}";`;
     } else {
@@ -2487,7 +2487,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     } else if (conn.driver === 'sqlite') {
       sql = `DELETE FROM "${obj.name}"; DELETE FROM sqlite_sequence WHERE name = '${obj.name}';`;
     } else if (conn.driver === 'mongodb') {
-      sql = `db.${obj.name}.deleteMany({});`;
+      sql = `db.getCollection(${JSON.stringify(obj.name)}).deleteMany({});`;
     } else if (conn.driver === 'qdrant') {
       sql = `POST /collections/${encodeURIComponent(obj.name)}/points/delete?wait=true\n{"filter":{}}`;
     } else if (isElasticsearch) {
