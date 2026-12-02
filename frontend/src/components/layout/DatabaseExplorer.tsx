@@ -522,7 +522,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       title: `${conn.name} - Users`,
       connectionId: conn.id,
       driver: conn.driver,
-      database: db || getDefaultDatabase(conn.driver) || 'mysql',
+      database: db || getDefaultDatabase(conn.driver) || '',
       schema: getDefaultSchema(conn.driver, db) || (conn.driver === 'oracle' ? (conn.username || 'SYSTEM').toUpperCase() : ''),
     });
   };
@@ -7246,8 +7246,8 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                         closeContextMenu();
                         handleOpenMoveTable(
                           contextMenu.connection!,
-                          contextMenu.database || (contextMenu.connection!.driver === 'postgres' ? 'postgres' : 'mysql'),
-                          contextMenu.schema || (contextMenu.connection!.driver === 'postgres' ? 'public' : contextMenu.database || 'mysql'),
+                          contextMenu.database || (contextMenu.connection!.driver === 'postgres' ? 'postgres' : ''),
+                          contextMenu.schema || (contextMenu.connection!.driver === 'postgres' ? 'public' : contextMenu.database || ''),
                           contextMenu.table!
                         );
                       }}

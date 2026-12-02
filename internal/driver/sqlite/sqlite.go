@@ -361,10 +361,11 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 			if err := trgRows.Scan(&tName, &tSQL); err == nil {
 				timing, event, body := parseSQLiteTriggerSQL(tSQL)
 				structure.Triggers = append(structure.Triggers, driver.TriggerMeta{
-					Name:      tName,
-					Timing:    timing,
-					Event:     event,
-					Statement: body,
+					Name:       tName,
+					Timing:     timing,
+					Event:      event,
+					Statement:  body,
+					Definition: tSQL,
 				})
 			}
 		}
