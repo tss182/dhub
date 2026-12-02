@@ -103,10 +103,12 @@ type CheckConstraintMeta struct {
 }
 
 type TriggerMeta struct {
-	Name      string `json:"name"`
-	Timing    string `json:"timing"`
-	Event     string `json:"event"`
-	Statement string `json:"statement"`
+	Name       string `json:"name"`
+	Timing     string `json:"timing"`
+	Event      string `json:"event"`
+	Statement  string `json:"statement"`
+	Definition string `json:"definition,omitempty"`
+	Condition  string `json:"condition,omitempty"`
 }
 
 type ProjectionMeta struct {
@@ -163,7 +165,8 @@ type QueryRequest struct {
 	Offset       int    `json:"offset"`
 	// SkipHistory keeps the statement out of the query history. UI-internal queries such as the
 	// activity monitor refresh and account management set it.
-	SkipHistory bool `json:"skipHistory,omitempty"`
+	SkipHistory    bool `json:"skipHistory,omitempty"`
+	TimeoutSeconds int  `json:"timeoutSeconds,omitempty"`
 }
 
 type StatementResult struct {

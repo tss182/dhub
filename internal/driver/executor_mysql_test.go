@@ -92,8 +92,8 @@ func TestNormalizeScannedValue_MySQLBinaryAndBit(t *testing.T) {
 			}
 		}
 	}
-	// Other dialects keep returning the raw string.
-	if got := normalizeScannedValue([]byte{0x41}, "BINARY", "sqlite"); got != "A" {
-		t.Errorf("sqlite changed: %#v", got)
+	// Other dialects keep returning the raw string for text/unmapped types.
+	if got := normalizeScannedValue([]byte{0x41}, "VARCHAR", "postgres"); got != "A" {
+		t.Errorf("postgres changed: %#v", got)
 	}
 }

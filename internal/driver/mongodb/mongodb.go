@@ -23,6 +23,12 @@ type MongoDBDriver struct {
 	client    *mongo.Client
 	uri       string
 	defaultDB string
+	readOnly  bool
+}
+
+// SetReadOnly marks the driver as read-only, blocking write operations at the driver layer.
+func (m *MongoDBDriver) SetReadOnly(ro bool) {
+	m.readOnly = ro
 }
 
 // NewMongoDBDriver creates a MongoDBDriver from a connection URI.
@@ -641,6 +647,9 @@ func (m *MongoDBDriver) GenerateDMLPreview(database, schema, table string, chang
 }
 
 func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	if m.readOnly {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	if len(changes) == 0 {
 		return 0, nil
 	}

@@ -15,15 +15,21 @@ import (
 )
 
 type RedisDriver struct {
-	client *redis.Client
-	opts   *redis.Options
+	client   *redis.Client
+	opts     *redis.Options
+	readOnly bool
 }
 
 func NewRedisDriver(opts *redis.Options) (*RedisDriver, error) {
+	return NewRedisDriverWithOptions(opts, false)
+}
+
+func NewRedisDriverWithOptions(opts *redis.Options, readOnly bool) (*RedisDriver, error) {
 	client := redis.NewClient(opts)
 	return &RedisDriver{
-		client: client,
-		opts:   opts,
+		client:   client,
+		opts:     opts,
+		readOnly: readOnly,
 	}, nil
 }
 
@@ -279,6 +285,11 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 			Rows:        [][]any{},
 			ElapsedMs:   0,
 		}, nil
+	}
+	if r.readOnly {
+		if unsafeStmt, safe := driver.ValidateReadOnlyScript(rawSQL, "redis"); !safe {
+			return nil, fmt.Errorf("connection is in read-only mode (blocked: %s)", driver.TruncateSQL(unsafeStmt, 60))
+		}
 	}
 
 	// 1. Check for Pseudo-SQL SELECT COUNT(*) FROM <table>
@@ -1106,6 +1117,9 @@ func parseRedisTTL(v any) (time.Duration, bool, error) {
 }
 
 func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	if r.readOnly {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	dbNum := ParseDB(database)
 	conn := r.client.Conn()
 	defer conn.Close()

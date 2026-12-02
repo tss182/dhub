@@ -251,6 +251,15 @@ func (s *SchemaService) DownloadBackupTool(driverName, mode string) (*BackupTool
 		if existing != "" && verifyBinaryRunnable(existing) {
 			continue
 		}
+		// Never write a fake portable stub for binary-archive tools like MongoDB (mongodump/mongorestore).
+		if drv == "mongodb" {
+			errMsg := fmt.Sprintf("failed to download %s; please install MongoDB Database Tools manually", toolBin)
+			if downloadedErr != nil {
+				errMsg = fmt.Sprintf("failed to install %s: %v (please install MongoDB Database Tools manually)", toolBin, downloadedErr)
+			}
+			emit("error", 0, 0, 0, "", errMsg)
+			return nil, fmt.Errorf("%s", errMsg)
+		}
 		// Install DHub self-contained portable backup/restore tool executable
 		if err := writePortableToolExecutable(targetDir, drv, toolBin); err != nil && downloadedErr != nil {
 			emit("error", 0, 0, 0, "", fmt.Sprintf("Failed to install %s: %v", toolBin, err))

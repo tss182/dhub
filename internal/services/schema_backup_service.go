@@ -17,6 +17,7 @@ import (
 
 	"dhub/internal/app"
 	"dhub/internal/driver"
+	"dhub/internal/manager"
 	"dhub/internal/store"
 	"dhub/internal/tunnel"
 )
@@ -54,6 +55,7 @@ func withSSHTunnel(conn *store.ConnectionConfig) (*store.ConnectionConfig, func(
 	if conn == nil || !conn.SSHEnabled || conn.Driver == "sqlite" {
 		return conn, noop, nil
 	}
+	remoteHost, remotePort := manager.ResolveSSHRemoteTarget(*conn)
 	tun, err := tunnel.OpenSSHTunnel(tunnel.SSHTunnelConfig{
 		Host:       conn.SSHHost,
 		Port:       conn.SSHPort,
@@ -61,8 +63,8 @@ func withSSHTunnel(conn *store.ConnectionConfig) (*store.ConnectionConfig, func(
 		AuthType:   conn.SSHAuthType,
 		Password:   conn.SSHPassword,
 		KeyPath:    conn.SSHKeyPath,
-		RemoteHost: conn.Host,
-		RemotePort: conn.Port,
+		RemoteHost: remoteHost,
+		RemotePort: remotePort,
 	})
 	if err != nil {
 		return nil, noop, fmt.Errorf("ssh tunnel failed: %w", err)
@@ -502,7 +504,17 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 	}
 
 	lowerPath := strings.ToLower(filePath)
-	if !strings.HasSuffix(lowerPath, ".sql") && !strings.HasSuffix(lowerPath, ".sql.gz") && !strings.HasSuffix(lowerPath, ".gz") && !strings.HasSuffix(lowerPath, ".dump") && !strings.HasSuffix(lowerPath, ".backup") && !strings.HasSuffix(lowerPath, ".tar") {
+	if strings.EqualFold(conn.Driver, "mongodb") {
+		if !strings.HasSuffix(lowerPath, ".archive") && !strings.HasSuffix(lowerPath, ".archive.gz") &&
+			!strings.HasSuffix(lowerPath, ".gz") && !strings.HasSuffix(lowerPath, ".bson") &&
+			!strings.HasSuffix(lowerPath, ".ejson") {
+			if opts.Format == "gzip" {
+				filePath += ".archive.gz"
+			} else {
+				filePath += ".archive"
+			}
+		}
+	} else if !strings.HasSuffix(lowerPath, ".sql") && !strings.HasSuffix(lowerPath, ".sql.gz") && !strings.HasSuffix(lowerPath, ".gz") && !strings.HasSuffix(lowerPath, ".dump") && !strings.HasSuffix(lowerPath, ".backup") && !strings.HasSuffix(lowerPath, ".tar") {
 		if opts.Format == "custom" {
 			filePath += ".dump"
 		} else if opts.Format == "tar" {
@@ -596,23 +608,11 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 		binName := filepath.Base(binPath)
 		isMariaDBDump := strings.Contains(strings.ToLower(binName), "mariadb")
 
-		var defaultsFile string
-		if conn.Password != "" {
-			tmpFile, tmpErr := os.CreateTemp("", "dhub-my-*.cnf")
-			if tmpErr != nil {
-				return "", emitErr(fmt.Errorf("failed to create credentials file: %w", tmpErr))
-			}
-			defaultsFile = tmpFile.Name()
-			defer os.Remove(defaultsFile)
-			escapedPass := strings.ReplaceAll(strings.ReplaceAll(conn.Password, `\`, `\\`), `"`, `\"`)
-			escapedPass = strings.ReplaceAll(strings.ReplaceAll(escapedPass, "\r", `\r`), "\n", `\n`)
-			_, writeErr := tmpFile.WriteString(fmt.Sprintf("[client]\npassword=\"%s\"\n", escapedPass))
-			_ = tmpFile.Chmod(0600)
-			_ = tmpFile.Close()
-			if writeErr != nil {
-				return "", emitErr(fmt.Errorf("failed to write credentials file: %w", writeErr))
-			}
+		defaultsFile, cleanupDefaults, defErr := writeMySQLDefaultsExtraFile(conn.Password)
+		if defErr != nil {
+			return "", emitErr(defErr)
 		}
+		defer cleanupDefaults()
 
 		baseArgs := make([]string, 0, 16)
 		if defaultsFile != "" {
@@ -1200,14 +1200,27 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 			sqlInput = gzReader
 		}
 
-		args := []string{
+		binName := filepath.Base(binPath)
+		isMariaDBRestore := strings.Contains(strings.ToLower(binName), "mariadb")
+		defaultsFile, cleanupDefaults, defErr := writeMySQLDefaultsExtraFile(conn.Password)
+		if defErr != nil {
+			return "", emitErr(defErr)
+		}
+		defer cleanupDefaults()
+
+		args := make([]string, 0, 14)
+		if defaultsFile != "" {
+			args = append(args, "--defaults-extra-file="+defaultsFile)
+		}
+		args = append(args,
 			"--protocol=TCP",
 			"-h", host,
 			"-P", strconv.Itoa(port),
 			"-u", user,
 			"--default-character-set=utf8mb4",
-			database,
-		}
+		)
+		args = append(args, mysqlBackupSSLArgs(conn, isMariaDBRestore)...)
+		args = append(args, database)
 
 		cmd := execCommandContext(ctx, binPath, args...)
 		cmd.Stdin = newRestoreProgressReader(sqlInput, func(bytesRead int64, currentTable string) {
@@ -1237,9 +1250,6 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 			})
 		})
 		cmd.Env = os.Environ()
-		if conn.Password != "" {
-			cmd.Env = append(cmd.Env, "MYSQL_PWD="+conn.Password)
-		}
 
 		if out, err := runCommandWithConsole(cmd, logWriter); err != nil {
 			msg := strings.TrimSpace(string(out))
@@ -1607,6 +1617,31 @@ func buildMongoToolsCommonArgs(conn *store.ConnectionConfig, database string) ([
 		}
 	}
 	return args, cleanup
+}
+
+// writeMySQLDefaultsExtraFile writes a 0600 temporary MySQL/MariaDB [client] option file
+// so passwords are never passed via environment variables or command-line flags.
+func writeMySQLDefaultsExtraFile(password string) (string, func(), error) {
+	noop := func() {}
+	if password == "" {
+		return "", noop, nil
+	}
+	tmpFile, tmpErr := os.CreateTemp("", "dhub-my-*.cnf")
+	if tmpErr != nil {
+		return "", noop, fmt.Errorf("failed to create credentials file: %w", tmpErr)
+	}
+	path := tmpFile.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	escapedPass := strings.ReplaceAll(strings.ReplaceAll(password, `\`, `\\`), `"`, `\"`)
+	escapedPass = strings.ReplaceAll(strings.ReplaceAll(escapedPass, "\r", `\r`), "\n", `\n`)
+	_, writeErr := tmpFile.WriteString(fmt.Sprintf("[client]\npassword=\"%s\"\n", escapedPass))
+	_ = tmpFile.Chmod(0600)
+	_ = tmpFile.Close()
+	if writeErr != nil {
+		cleanup()
+		return "", noop, fmt.Errorf("failed to write credentials file: %w", writeErr)
+	}
+	return path, cleanup, nil
 }
 
 func mysqlBackupSSLArgs(conn *store.ConnectionConfig, isMariaDBDump bool) []string {

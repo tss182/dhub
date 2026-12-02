@@ -291,7 +291,12 @@ func quoteIdentifier(driverType, name string) string {
 		return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 	case "mssql", "sqlserver":
 		return "[" + strings.ReplaceAll(name, "]", "]]") + "]"
-	case "redis", "mongodb", "mongo", "qdrant", "elasticsearch", "es":
+	case "redis":
+		if strings.ContainsAny(name, " \t\r\n;\"") {
+			return `"` + strings.ReplaceAll(name, `"`, `\"`) + `"`
+		}
+		return name
+	case "mongodb", "mongo", "qdrant", "elasticsearch", "es":
 		return name
 	default:
 		return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
@@ -1056,11 +1061,13 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 			}
 		}
 		affected, err := drv.ApplyChanges(ctx, req.Database, req.Schema, req.Table, batch)
+		if affected > 0 {
+			totalImported += affected
+		}
 		if err != nil {
 			e.emitProgress(opID, "import", "error", totalImported, err.Error())
 			return fmt.Errorf("failed to apply batch of %d rows: %w", len(batch), err)
 		}
-		totalImported += affected
 		batch = batch[:0]
 		e.emitProgress(opID, "import", "running", totalImported, fmt.Sprintf("Imported %d rows...", totalImported))
 		return nil
@@ -1320,7 +1327,9 @@ func parseJSONIfPossible(val any) any {
 	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
 		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
 		var parsed any
-		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if dec.Decode(&parsed) == nil {
 			return parsed
 		}
 	}

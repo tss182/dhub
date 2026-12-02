@@ -3,14 +3,22 @@ package driver
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"sync"
+	"time"
+)
+
+const (
+	defaultMaxTabSessions = 32
+	defaultTabIdleTTL     = 30 * time.Minute
 )
 
 type tabConnEntry struct {
-	mu   sync.Mutex
-	conn *sql.Conn
-	db   string
-	inTx bool
+	mu       sync.Mutex
+	conn     *sql.Conn
+	db       string
+	inTx     bool
+	lastUsed time.Time
 }
 
 // TabSessionManager pins one *sql.Conn per console tabID so session-scoped state
@@ -19,6 +27,7 @@ type TabSessionManager struct {
 	mu       sync.Mutex
 	sessions map[string]*tabConnEntry
 	poolFor  func(database string) (*sql.DB, error)
+	cleanup  func(ctx context.Context, conn *sql.Conn)
 }
 
 // NewTabSessionManager creates a TabSessionManager backed by the given pool resolver.
@@ -29,17 +38,85 @@ func NewTabSessionManager(poolFor func(database string) (*sql.DB, error)) *TabSe
 	}
 }
 
+// SetCleanup registers an optional hook called before a pinned *sql.Conn is returned to the pool.
+func (m *TabSessionManager) SetCleanup(fn func(ctx context.Context, conn *sql.Conn)) {
+	m.mu.Lock()
+	m.cleanup = fn
+	m.mu.Unlock()
+}
+
+func (m *TabSessionManager) closeConn(conn *sql.Conn) {
+	if conn == nil {
+		return
+	}
+	m.mu.Lock()
+	cleanup := m.cleanup
+	m.mu.Unlock()
+	if cleanup != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		cleanup(ctx, conn)
+		cancel()
+	}
+	_ = conn.Close()
+}
+
 func (m *TabSessionManager) getOrCreateEntry(tabID string) *tabConnEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessions == nil {
 		m.sessions = make(map[string]*tabConnEntry)
 	}
-	e, ok := m.sessions[tabID]
-	if !ok {
-		e = &tabConnEntry{}
-		m.sessions[tabID] = e
+	if e, ok := m.sessions[tabID]; ok {
+		return e
 	}
+	now := time.Now()
+	// Evict idle sessions without active transactions if we exceed TTL or capacity.
+	var stale []*sql.Conn
+	for id, entry := range m.sessions {
+		if entry.mu.TryLock() {
+			if !entry.inTx && entry.conn != nil && now.Sub(entry.lastUsed) > defaultTabIdleTTL {
+				stale = append(stale, entry.conn)
+				entry.conn = nil
+				delete(m.sessions, id)
+			}
+			entry.mu.Unlock()
+		}
+	}
+	if len(m.sessions) >= defaultMaxTabSessions {
+		var oldestID string
+		var oldestEntry *tabConnEntry
+		var oldestTime time.Time
+		for id, entry := range m.sessions {
+			if entry.mu.TryLock() {
+				isCandidate := !entry.inTx && (oldestEntry == nil || entry.lastUsed.Before(oldestTime))
+				if isCandidate {
+					oldestID = id
+					oldestEntry = entry
+					oldestTime = entry.lastUsed
+				}
+				entry.mu.Unlock()
+			}
+		}
+		if oldestEntry != nil && oldestEntry.mu.TryLock() {
+			if !oldestEntry.inTx {
+				if oldestEntry.conn != nil {
+					stale = append(stale, oldestEntry.conn)
+					oldestEntry.conn = nil
+				}
+				delete(m.sessions, oldestID)
+			}
+			oldestEntry.mu.Unlock()
+		}
+	}
+	if len(stale) > 0 {
+		go func(conns []*sql.Conn) {
+			for _, c := range conns {
+				m.closeConn(c)
+			}
+		}(stale)
+	}
+	e := &tabConnEntry{lastUsed: now}
+	m.sessions[tabID] = e
 	return e
 }
 
@@ -51,7 +128,7 @@ func (m *TabSessionManager) Acquire(ctx context.Context, tabID, database string)
 
 	if e.conn != nil {
 		if !e.inTx && database != "" && e.db != "" && e.db != database {
-			_ = e.conn.Close()
+			m.closeConn(e.conn)
 			e.conn = nil
 		} else if pErr := e.conn.PingContext(ctx); pErr != nil {
 			_ = e.conn.Close()
@@ -75,6 +152,7 @@ func (m *TabSessionManager) Acquire(ctx context.Context, tabID, database string)
 		e.db = database
 		e.inTx = false
 	}
+	e.lastUsed = time.Now()
 
 	return e.conn, func() { e.mu.Unlock() }, sessionReset, nil
 }
@@ -106,7 +184,24 @@ func (m *TabSessionManager) TxEnded(tabID string) {
 	}
 	e.mu.Lock()
 	e.inTx = false
+	e.lastUsed = time.Now()
 	e.mu.Unlock()
+}
+
+// WithRawConn invokes fn with the underlying driver connection for an active tab session.
+func (m *TabSessionManager) WithRawConn(tabID string, fn func(driverConn any) error) error {
+	m.mu.Lock()
+	e, ok := m.sessions[tabID]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no active session for tab %q", tabID)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.conn == nil {
+		return fmt.Errorf("tab %q has no open connection", tabID)
+	}
+	return e.conn.Raw(fn)
 }
 
 // CloseSession closes and removes any pinned connection for tabID.
@@ -122,7 +217,7 @@ func (m *TabSessionManager) CloseSession(tabID string) {
 	}
 	e.mu.Lock()
 	if e.conn != nil {
-		_ = e.conn.Close()
+		m.closeConn(e.conn)
 		e.conn = nil
 	}
 	e.inTx = false
@@ -141,7 +236,7 @@ func (m *TabSessionManager) CloseAll() {
 	for _, e := range entries {
 		e.mu.Lock()
 		if e.conn != nil {
-			_ = e.conn.Close()
+			m.closeConn(e.conn)
 			e.conn = nil
 		}
 		e.inTx = false

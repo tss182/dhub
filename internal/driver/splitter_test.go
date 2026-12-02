@@ -384,3 +384,45 @@ func TestSplitStatementsForDialect_MSSQLAndOracleBatch(t *testing.T) {
 		t.Fatalf("Oracle / split = %#v, want %#v", gotOracle, wantOracle)
 	}
 }
+
+func TestOracleReadOnlyBypassQQuoteAndWithFunction(t *testing.T) {
+	blocked := []string{
+		"WITH FUNCTION f RETURN NUMBER IS x VARCHAR2(10) := q'[']'; PRAGMA AUTONOMOUS_TRANSACTION; BEGIN DELETE FROM emp; COMMIT; RETURN 1; END; -- '\nSELECT f() FROM dual",
+		"SELECT UTL_HTTP.REQUEST('http://127.0.0.1/') FROM dual",
+		"SELECT * FROM emp FOR UPDATE",
+	}
+	for _, q := range blocked {
+		if _, ok := ValidateReadOnlyScript(q, "oracle"); ok {
+			t.Errorf("expected Oracle read-only gate to block %q", q)
+		}
+	}
+	allowed := []string{
+		"SELECT q'[DELETE FROM t]' FROM dual",
+		"SELECT 'DELETE' FROM dual",
+	}
+	for _, q := range allowed {
+		if bad, ok := ValidateReadOnlyScript(q, "oracle"); !ok {
+			t.Errorf("expected Oracle read-only gate to allow %q, blocked at %q", q, bad)
+		}
+	}
+}
+
+func TestClickHouseReadOnlyBlocksExternalTableFunctions(t *testing.T) {
+	for _, q := range []string{
+		"SELECT * FROM url('http://x', 'CSV')",
+		"SELECT * FROM file('passwd', 'CSV')",
+		"SELECT * FROM remote('127.0.0.1:9000', 'system', 'one')",
+	} {
+		if _, ok := ValidateReadOnlyScript(q, "clickhouse"); ok {
+			t.Errorf("expected ClickHouse read-only gate to block %q", q)
+		}
+	}
+	for _, q := range []string{
+		"SELECT url FROM events",
+		"SELECT 1 SETTINGS max_threads = 2",
+	} {
+		if bad, ok := ValidateReadOnlyScript(q, "clickhouse"); !ok {
+			t.Errorf("expected ClickHouse read-only gate to allow %q, blocked at %q", q, bad)
+		}
+	}
+}

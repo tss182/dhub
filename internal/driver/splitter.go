@@ -69,14 +69,15 @@ func isMySQLDashComment(runes []rune, afterDashes int) bool {
 	return unicode.IsSpace(runes[afterDashes]) || unicode.IsControl(runes[afterDashes])
 }
 
-// executableCommentLen returns the length of the "/*!" or "/*M!" opener at runes[i:], or 0.
-// MySQL runs the body of "/*! ... */" as SQL, and MariaDB also runs "/*M! ... */".
-func executableCommentLen(runes []rune, i int, isMariaDB bool) int {
+// executableCommentLen returns the length of the "/*!", "/*M!", or "/*m!" opener at runes[i:], or 0.
+// MySQL runs the body of "/*! ... */" as SQL, and MariaDB also runs "/*M! ... */" / "/*m! ... */"
+// even when connected through the MySQL driver.
+func executableCommentLen(runes []rune, i int, _ bool) int {
 	if i+2 < len(runes) && runes[i] == '/' && runes[i+1] == '*' {
 		if runes[i+2] == '!' {
 			return 3
 		}
-		if isMariaDB && i+3 < len(runes) && runes[i+2] == 'M' && runes[i+3] == '!' {
+		if i+3 < len(runes) && (runes[i+2] == 'M' || runes[i+2] == 'm') && runes[i+3] == '!' {
 			return 4
 		}
 	}
@@ -809,6 +810,34 @@ func sanitizeSQLFlags(sql, dialect string) (string, bool, bool) {
 			out.WriteRune(' ')
 			continue
 		}
+		// Oracle alternative quoting literal: [nN]?[qQ]'<delim>...<delim>'
+		if rules.isOracle && (r == 'q' || r == 'Q') && i+2 < n && runes[i+1] == '\'' && (i == 0 || !isIdentChar(runes[i-1]) || ((runes[i-1] == 'n' || runes[i-1] == 'N') && (i == 1 || !isIdentChar(runes[i-2])))) {
+			openDelim := runes[i+2]
+			closeDelim := openDelim
+			switch openDelim {
+			case '[':
+				closeDelim = ']'
+			case '{':
+				closeDelim = '}'
+			case '(':
+				closeDelim = ')'
+			case '<':
+				closeDelim = '>'
+			}
+			j := i + 3
+			for j < n {
+				if runes[j] == closeDelim && j+1 < n && runes[j+1] == '\'' {
+					j++
+					break
+				}
+				j++
+			}
+			for k := i; k <= j && k < n; k++ {
+				out.WriteRune(' ')
+			}
+			i = j
+			continue
+		}
 		if r == '"' {
 			inDouble = true
 			out.WriteRune(' ')
@@ -1030,6 +1059,14 @@ func IsReadOnlySafeQueryForDialect(sql, dialect string) bool {
 		if _, hasExec := sanitizeSQL(sql, d); hasExec {
 			return false
 		}
+		sanitizedMy, _ := sanitizeSQL(sql, d)
+		if containsStandaloneWord(strings.ToUpper(sanitizedMy),
+			"REPLACE", "HANDLER", "DO", "LOCK", "UNLOCK", "FLUSH", "RESET", "PURGE",
+			"INSTALL", "UNINSTALL", "BINLOG", "PREPARE", "DEALLOCATE",
+			"GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS",
+		) {
+			return false
+		}
 	}
 	clean := StripLeadingComments(sql)
 	isHTTPDialect := d == "qdrant" || d == "elasticsearch" || d == "es" || d == ""
@@ -1070,6 +1107,28 @@ func IsReadOnlySafeQueryForDialect(sql, dialect string) bool {
 		) {
 			return false
 		}
+		// Also block mutating PRAGMA function-call forms like PRAGMA journal_mode(WAL) when non-empty parens appear.
+		for _, pkw := range []string{
+			"QUERY_ONLY", "JOURNAL_MODE", "SYNCHRONOUS", "CACHE_SIZE", "TEMP_STORE", "FOREIGN_KEYS",
+			"AUTO_VACUUM", "LOCKING_MODE", "SECURE_DELETE", "MMAP_SIZE", "BUSY_TIMEOUT",
+			"USER_VERSION", "APPLICATION_ID", "ENCODING", "PAGE_SIZE", "RECURSIVE_TRIGGERS",
+		} {
+			if containsFunctionCall(sanitizedUpper, pkw) {
+				return false
+			}
+		}
+	}
+	if d == "clickhouse" {
+		for _, fn := range []string{
+			"URL", "S3", "S3CLUSTER", "GCS", "COSN", "OSS", "HDFS", "HDFSCLUSTER",
+			"AZUREBLOBSTORAGE", "FILE", "REMOTE", "REMOTESECURE", "MYSQL", "POSTGRESQL",
+			"MONGODB", "REDIS", "SQLITE", "JDBC", "ODBC", "EXECUTABLE", "EXECUTABLEPOOL",
+			"DELTALAKE", "ICEBERG", "HUDI",
+		} {
+			if containsFunctionCall(sanitizedUpper, fn) {
+				return false
+			}
+		}
 	}
 	if containsStandaloneWord(sanitizedUpper,
 		"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE",
@@ -1089,11 +1148,50 @@ func IsReadOnlySafeQueryForDialect(sql, dialect string) bool {
 	) {
 		return false
 	}
+	if d == "oracle" {
+		if containsStandaloneWord(sanitizedUpper,
+			"PRAGMA", "AUTONOMOUS_TRANSACTION",
+			"DBMS_SQL", "DBMS_SCHEDULER", "DBMS_JOB", "DBMS_PIPE", "DBMS_LDAP",
+			"UTL_HTTP", "UTL_TCP", "UTL_SMTP", "UTL_FILE", "UTL_INADDR",
+			"FLASHBACK", "PURGE",
+		) {
+			return false
+		}
+		if hasLeadingKeyword(upper, "WITH") && (containsStandaloneWord(sanitizedUpper, "FUNCTION") || containsStandaloneWord(sanitizedUpper, "PROCEDURE")) {
+			return false
+		}
+		if containsStandaloneWord(sanitizedUpper, "FOR") && containsStandaloneWord(sanitizedUpper, "UPDATE") {
+			return false
+		}
+	}
 	// Block SELECT ... INTO OUTFILE / INTO DUMPFILE
 	if containsStandaloneWord(sanitizedUpper, "OUTFILE") || containsStandaloneWord(sanitizedUpper, "DUMPFILE") {
 		return false
 	}
 	return true
+}
+
+func containsFunctionCall(upperSQL, fnName string) bool {
+	idx := 0
+	for {
+		pos := strings.Index(upperSQL[idx:], fnName)
+		if pos == -1 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(fnName)
+		prevOK := start == 0 || !isIdentChar(rune(upperSQL[start-1]))
+		if prevOK {
+			j := end
+			for j < len(upperSQL) && (upperSQL[j] == ' ' || upperSQL[j] == '\t' || upperSQL[j] == '\r' || upperSQL[j] == '\n') {
+				j++
+			}
+			if j < len(upperSQL) && upperSQL[j] == '(' {
+				return true
+			}
+		}
+		idx = end
+	}
 }
 
 // TruncateSQL shortens a SQL string for display in log messages.
@@ -1552,7 +1650,8 @@ func IsReadOnlySafeMongoQuery(stmt string) bool {
 	// Aggregate is read-only unless it uses $out or $merge (strip backslashes so "\$out" cannot bypass)
 	if hasMongoMethod(sanitizedLower, "aggregate") {
 		noEscapeLower := strings.ReplaceAll(lower, "\\", "")
-		if strings.Contains(noEscapeLower, "$out") || strings.Contains(noEscapeLower, "$merge") {
+		if strings.Contains(noEscapeLower, "$out") || strings.Contains(noEscapeLower, "$merge") ||
+			strings.Contains(noEscapeLower, "u0024out") || strings.Contains(noEscapeLower, "u0024merge") {
 			return false
 		}
 		return true
@@ -1576,9 +1675,17 @@ func IsReadOnlySafeMongoQuery(stmt string) bool {
 	if strings.HasPrefix(trimmedSanitized, "db.runcommand") || strings.HasPrefix(trimmedSanitized, "db.admincommand") || strings.HasPrefix(trimmedSanitized, "{") {
 		cmdKey := extractMongoCommandKey(clean)
 		switch cmdKey {
+		case "explain":
+			// Only allow explain over read-only operations (block explain wrapping findAndModify, delete, update, insert, drop).
+			for _, mut := range []string{"findandmodify", "delete", "update", "insert", "drop", "create", "collmod"} {
+				if strings.Contains(lower, mut) {
+					return false
+				}
+			}
+			return true
 		case "ping", "hello", "ismaster", "buildinfo", "serverstatus", "dbstats",
 			"collstats", "listcollections", "listdatabases", "listindexes",
-			"usersinfo", "rolesinfo", "explain", "count", "distinct", "find",
+			"usersinfo", "rolesinfo", "count", "distinct", "find",
 			"replsetgetstatus", "replsetgetconfig", "listshards", "listcommands":
 			return true
 		}
@@ -1705,8 +1812,8 @@ func IsReadOnlySafeRedisQuery(stmt string) bool {
 	}
 	cmd := strings.ToUpper(args[0])
 	switch cmd {
-	case "PING", "ECHO", "INFO", "DBSIZE", "TIME", "LASTSAVE", "LOLWUT", "HELLO",
-		"COMMAND", "OBJECT",
+	case "PING", "ECHO", "INFO", "DBSIZE", "TIME", "LASTSAVE", "LOLWUT",
+		"COMMAND", "OBJECT", "SORT_RO", "EVAL_RO", "EVALSHA_RO", "FCALL_RO",
 		"EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "KEYS", "SCAN", "RANDOMKEY", "DUMP",
 		"GET", "MGET", "GETRANGE", "STRLEN", "GETBIT", "BITCOUNT", "BITPOS", "LCS",
 		"HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HSTRLEN", "HSCAN", "HRANDFIELD",
@@ -1719,6 +1826,31 @@ func IsReadOnlySafeRedisQuery(stmt string) bool {
 		"JSON.GET", "JSON.MGET", "JSON.TYPE", "JSON.STRLEN", "JSON.OBJLEN", "JSON.OBJKEYS", "JSON.ARRLEN", "JSON.ARRINDEX",
 		"FT.SEARCH", "FT.AGGREGATE", "FT.INFO", "FT._LIST", "FT.EXPLAIN", "FT.EXPLAINCLI", "FT.PROFILE", "FT.TAGVALS", "FT.SUGGET", "FT.SUGLEN", "FT.SYNDUMP", "FT.SPELLCHECK", "FT.DICTUMP":
 		return true
+	case "HELLO":
+		for _, a := range args[1:] {
+			if strings.EqualFold(a, "AUTH") || strings.EqualFold(a, "SETNAME") {
+				return false
+			}
+		}
+		return len(args) <= 2
+	case "FUNCTION":
+		if len(args) < 2 {
+			return false
+		}
+		switch strings.ToUpper(args[1]) {
+		case "LIST", "STATS", "DUMP", "HELP":
+			return true
+		}
+		return false
+	case "SCRIPT":
+		if len(args) < 2 {
+			return false
+		}
+		switch strings.ToUpper(args[1]) {
+		case "EXISTS", "SHOW", "HELP":
+			return true
+		}
+		return false
 	case "CONFIG", "FT.CONFIG":
 		return len(args) >= 2 && strings.EqualFold(args[1], "GET")
 	case "CLIENT":
@@ -1795,7 +1927,7 @@ func ValidateReadOnlyScript(script, dialect string) (string, bool) {
 		// Preserve single pseudo-SQL SELECT * / SELECT COUNT(*) FROM ... queries
 		trimmed := strings.TrimSpace(script)
 		upper := strings.ToUpper(trimmed)
-		if (hasLeadingKeyword(upper, "SELECT") && strings.Contains(upper, " FROM ")) && !strings.ContainsAny(trimmed, "\n\r") {
+		if (hasLeadingKeyword(upper, "SELECT") && strings.Contains(upper, " FROM ")) && !strings.ContainsAny(trimmed, "\n\r;") {
 			statements = []string{trimmed}
 		} else {
 			statements = SplitRedisStatements(script)

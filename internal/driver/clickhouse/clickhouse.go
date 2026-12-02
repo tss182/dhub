@@ -28,6 +28,7 @@ type ClickHouseDriver struct {
 	connStr   string
 	defaultDB string
 	tlsCfg    *tls.Config
+	readOnly  bool
 
 	mu        sync.Mutex
 	pools     map[string]*sql.DB
@@ -65,6 +66,10 @@ func NewClickHouseDriver(connStr string) (*ClickHouseDriver, error) {
 }
 
 func NewClickHouseDriverWithTLS(connStr string, tlsCfg *tls.Config) (*ClickHouseDriver, error) {
+	return NewClickHouseDriverWithOptions(connStr, tlsCfg, false)
+}
+
+func NewClickHouseDriverWithOptions(connStr string, tlsCfg *tls.Config, readOnly bool) (*ClickHouseDriver, error) {
 	db, err := openPool(connStr, tlsCfg)
 	if err != nil {
 		return nil, err
@@ -83,6 +88,7 @@ func NewClickHouseDriverWithTLS(connStr string, tlsCfg *tls.Config) (*ClickHouse
 		connStr:   connStr,
 		defaultDB: defaultDB,
 		tlsCfg:    tlsCfg,
+		readOnly:  readOnly,
 		pools:     make(map[string]*sql.DB),
 	}, nil
 }
@@ -817,6 +823,9 @@ func (c *ClickHouseDriver) GenerateDMLPreview(database, schema, table string, ch
 }
 
 func (c *ClickHouseDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	if c.readOnly {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	targetDB := resolveCHDatabase(database, schema, c.defaultDB)
 	db, err := c.dbFor(targetDB)
 	if err != nil {

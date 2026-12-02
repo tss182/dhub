@@ -27,6 +27,7 @@ type ElasticsearchDriver struct {
 	username   string
 	password   string
 	hostHeader string
+	readOnly   bool
 	client     *http.Client
 
 	mu                 sync.Mutex
@@ -37,7 +38,16 @@ type ElasticsearchDriver struct {
 
 // SetHostHeader overrides the HTTP Host header (used when connecting through an SSH local port forward).
 func (e *ElasticsearchDriver) SetHostHeader(host string) {
+	e.mu.Lock()
 	e.hostHeader = strings.TrimSpace(host)
+	e.mu.Unlock()
+}
+
+// SetReadOnly marks the driver as read-only, blocking write operations at the driver layer.
+func (e *ElasticsearchDriver) SetReadOnly(ro bool) {
+	e.mu.Lock()
+	e.readOnly = ro
+	e.mu.Unlock()
 }
 
 // NewElasticsearchDriver creates an Elasticsearch driver targeting baseURL (e.g. http://127.0.0.1:9200).
@@ -124,8 +134,11 @@ func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string
 	if err != nil {
 		return nil, 0, err
 	}
-	if e.hostHeader != "" {
-		req.Host = e.hostHeader
+	e.mu.Lock()
+	hostHeader := e.hostHeader
+	e.mu.Unlock()
+	if hostHeader != "" {
+		req.Host = hostHeader
 	}
 	if body != nil {
 		if ndjson {
@@ -173,9 +186,13 @@ func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	const maxESResponseBytes = 64 << 20 // 64 MiB safety cap against OOM
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxESResponseBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, err
+	}
+	if len(respBytes) > maxESResponseBytes {
+		return nil, resp.StatusCode, fmt.Errorf("elasticsearch response exceeds %d MiB safety limit", maxESResponseBytes>>20)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -1944,6 +1961,12 @@ func (e *ElasticsearchDriver) GenerateDMLPreview(database, schema, table string,
 }
 
 func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	e.mu.Lock()
+	ro := e.readOnly
+	e.mu.Unlock()
+	if ro {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	if len(changes) == 0 {
 		return 0, nil
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -324,4 +326,74 @@ func TestSQLite_CheckConstraints_And_TabSessionManager(t *testing.T) {
 	}
 
 	mgr.CloseSession("tab-1")
+}
+
+func TestBuildFileURI(t *testing.T) {
+	params := url.Values{}
+	params.Set("mode", "ro")
+	uri, err := buildFileURI("/tmp/a b#.db", params)
+	if err != nil {
+		t.Fatalf("buildFileURI failed: %v", err)
+	}
+	if !strings.HasPrefix(uri, "file:///") || !strings.Contains(uri, "a%20b%23.db") || !strings.Contains(uri, "mode=ro") {
+		t.Fatalf("unexpected URI: %s", uri)
+	}
+	existing, err := buildFileURI("file:x.db?cache=shared", params)
+	if err != nil {
+		t.Fatalf("buildFileURI existing failed: %v", err)
+	}
+	if existing != "file:x.db?cache=shared&mode=ro" {
+		t.Fatalf("unexpected existing URI: %s", existing)
+	}
+}
+
+func TestReadOnlyRejectsWrites(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ro_test.db")
+	rw, err := NewSQLiteDriverWithOptions(dbPath, false)
+	if err != nil {
+		t.Fatalf("open rw: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := rw.Execute(ctx, driver.QueryRequest{SQL: "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a');"}); err != nil {
+		t.Fatalf("seed rw: %v", err)
+	}
+	_ = rw.Close()
+
+	ro, err := NewSQLiteDriverWithOptions(dbPath, true)
+	if err != nil {
+		t.Fatalf("open ro: %v", err)
+	}
+	defer ro.Close()
+
+	// Reads & metadata must succeed.
+	if res, err := ro.Execute(ctx, driver.QueryRequest{SQL: "SELECT * FROM t"}); err != nil || res.Error != "" || len(res.Rows) != 1 {
+		t.Fatalf("expected read to succeed, got res=%+v err=%v", res, err)
+	}
+	if _, err := ro.GetTableStructure(ctx, "main", "main", "t"); err != nil {
+		t.Fatalf("GetTableStructure on ro failed: %v", err)
+	}
+
+	// Writes & state-mutating PRAGMAs must be rejected by authorizer / mode=ro.
+	nPath := filepath.Join(dir, "n.db")
+	vPath := filepath.Join(dir, "v.db")
+	for _, stmt := range []string{
+		"PRAGMA query_only(OFF)",
+		"PRAGMA user_version(5)",
+		"PRAGMA journal_mode(DELETE)",
+		"INSERT INTO t VALUES(2, 'b')",
+		fmt.Sprintf("ATTACH '%s' AS n", nPath),
+		fmt.Sprintf("VACUUM INTO '%s'", vPath),
+	} {
+		res, err := ro.Execute(ctx, driver.QueryRequest{SQL: stmt})
+		if err == nil && (res == nil || res.Error == "") {
+			t.Fatalf("expected %q to fail on read-only SQLite connection, but it succeeded", stmt)
+		}
+	}
+	if _, err := os.Stat(nPath); err == nil {
+		t.Fatalf("unexpected attached db file created: %s", nPath)
+	}
+	if _, err := os.Stat(vPath); err == nil {
+		t.Fatalf("unexpected vacuum db file created: %s", vPath)
+	}
 }

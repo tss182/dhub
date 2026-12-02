@@ -1865,7 +1865,7 @@ export const SqlWorksheet: React.FC<SqlWorksheetProps> = ({
         prefix = 'EXPLAIN FORMAT=JSON ';
       }
     } else if (drv === 'mssql') {
-      prefix = 'SET SHOWPLAN_ALL ON; ';
+      prefix = 'EXPLAIN ';
     } else if (drv === 'sqlite') {
       prefix = 'EXPLAIN QUERY PLAN ';
     } else if (drv === 'clickhouse') {

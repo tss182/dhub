@@ -29,6 +29,7 @@ type QdrantDriver struct {
 	baseURL     string
 	apiKey      string
 	hostHeader  string
+	readOnly    bool
 	client      *http.Client
 	cursorMu    sync.Mutex
 	cursorCache map[string]map[int]any
@@ -37,6 +38,11 @@ type QdrantDriver struct {
 // SetHostHeader overrides the HTTP Host header (used when tunneling over SSH).
 func (q *QdrantDriver) SetHostHeader(host string) {
 	q.hostHeader = strings.TrimSpace(host)
+}
+
+// SetReadOnly marks the driver as read-only, blocking write operations at the driver layer.
+func (q *QdrantDriver) SetReadOnly(ro bool) {
+	q.readOnly = ro
 }
 
 // NewQdrantDriver creates a Qdrant driver targeting baseURL (e.g. http://127.0.0.1:6333).
@@ -112,9 +118,13 @@ func (q *QdrantDriver) doRequest(ctx context.Context, method, path string, body 
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	const maxResponseBytes = 64 << 20 // 64 MiB safety cap against OOM
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, err
+	}
+	if len(respBytes) > maxResponseBytes {
+		return nil, resp.StatusCode, fmt.Errorf("qdrant response exceeds %d MiB safety limit", maxResponseBytes>>20)
 	}
 
 	if resp.StatusCode >= 400 {
@@ -1888,7 +1898,7 @@ func (q *QdrantDriver) executeSingle(ctx context.Context, req driver.QueryReques
 			return nil, err
 		}
 		var scrollResp scrollResult
-		if err := json.Unmarshal(respBytes, &scrollResp); err != nil {
+		if err := decodeJSONUseNumber(respBytes, &scrollResp); err != nil {
 			return nil, err
 		}
 
@@ -2237,6 +2247,9 @@ func (q *QdrantDriver) GenerateDMLPreview(database, schema, table string, change
 }
 
 func (q *QdrantDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	if q.readOnly {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	defer q.invalidateCursorCache(table)
 	var totalAffected int64
 	escapedTable := url.PathEscape(table)

@@ -33,17 +33,20 @@ var secretPatterns = []*regexp.Regexp{
 	// MongoDB: pwd: "x" / 'x', changeUserPassword("u", "x")
 	regexp.MustCompile(`(?i)(["']?pwd["']?\s*:\s*)` + sqlStringLiteral),
 	regexp.MustCompile(`(?i)(\bchangeUserPassword\s*\(\s*` + sqlStringLiteral + `\s*,\s*)` + sqlStringLiteral),
-	// Elasticsearch: "password": "x"
-	regexp.MustCompile(`(?i)("password"\s*:\s*)"(?:[^"\\]|\\.)*"`),
+	// Elasticsearch / HTTP / NoSQL JSON secrets: "password", "apiKey", "api_key", "token", "secret", etc.
+	regexp.MustCompile(`(?i)("(?:password|passwordHash|api_?key|access_?key|secret_?(?:access_?key)?|token|private_?key|client_?secret)"\s*:\s*)"(?:[^"\\]|\\.)*"`),
 	// Redis: AUTH [user] secret, CONFIG SET requirepass secret, ACL SETUSER u >secret
 	regexp.MustCompile(`(?i)(^\s*AUTH\s+(?:\S+\s+)?)(\S+)`),
 	regexp.MustCompile(`(?i)(\bCONFIG\s+SET\s+requirepass\s+)(\S+)`),
 	regexp.MustCompile(`(?i)(\bACL\s+SETUSER\s+\S+[^;\n]*?\s>)(\S+)`),
 }
 
+var uriSecretPattern = regexp.MustCompile(`(?i)((?:https?|mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|clickhouse)://[^:@/\s]*:)([^@/\s]+)(@)`)
+
 // RedactSQLSecrets masks passwords and password hashes in account-management SQL so they are not
 // written to the local query history.
 func RedactSQLSecrets(sql string) string {
+	sql = uriSecretPattern.ReplaceAllString(sql, `${1}'***'${3}`)
 	for _, re := range secretPatterns {
 		sql = re.ReplaceAllString(sql, `${1}'***'`)
 	}

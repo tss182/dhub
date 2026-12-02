@@ -3,14 +3,17 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
 	"dhub/internal/driver"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 type SQLiteDriver struct {
@@ -20,6 +23,65 @@ type SQLiteDriver struct {
 
 func NewSQLiteDriver(filePath string) (*SQLiteDriver, error) {
 	return NewSQLiteDriverWithOptions(filePath, false)
+}
+
+type sqliteConnector struct {
+	d   *sqlite.Driver
+	dsn string
+}
+
+func (c sqliteConnector) Connect(context.Context) (sqldriver.Conn, error) { return c.d.Open(c.dsn) }
+func (c sqliteConnector) Driver() sqldriver.Driver                        { return c.d }
+
+var readOnlyInfoPragmas = map[string]bool{
+	"table_info": true, "table_xinfo": true, "table_list": true, "index_list": true,
+	"index_info": true, "index_xinfo": true, "foreign_key_list": true,
+	"foreign_key_check": true, "integrity_check": true, "quick_check": true,
+	"database_list": true, "compile_options": true, "collation_list": true,
+	"function_list": true, "module_list": true, "pragma_list": true,
+}
+
+func readOnlyAuthorizer(action sqlite.AuthorizerActionCode, a1, a2, db, tv string) sqlite.AuthorizerReturnCode {
+	switch action {
+	case sqlite.AuthSelect, sqlite.AuthRead, sqlite.AuthFunction,
+		sqlite.AuthTransaction, sqlite.AuthSavepoint, sqlite.AuthRecursive:
+		return sqlite.AuthorizerOK
+	case sqlite.AuthPragma:
+		name := strings.ToLower(a1)
+		if a2 == "" {
+			return sqlite.AuthorizerOK
+		}
+		if readOnlyInfoPragmas[name] {
+			return sqlite.AuthorizerOK
+		}
+		return sqlite.AuthorizerDeny
+	}
+	return sqlite.AuthorizerDeny
+}
+
+// buildFileURI converts a local filesystem path into a file: URI so SQLite honors query params like mode=ro.
+func buildFileURI(path string, params url.Values) (string, error) {
+	if strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		encoded := params.Encode()
+		if encoded == "" {
+			return path, nil
+		}
+		return path + sep + encoded, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(abs)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p, RawQuery: params.Encode()}
+	return u.String(), nil
 }
 
 func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, error) {
@@ -36,27 +98,46 @@ func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, 
 		}
 	}
 
-	dsn := cleanPath
+	var db *sql.DB
+	var err error
 	if readOnly {
-		sep := "?"
-		if strings.Contains(cleanPath, "?") {
-			sep = "&"
-		}
+		params := url.Values{}
 		if !isMemory && !strings.Contains(cleanPath, "mode=") {
-			dsn = cleanPath + sep + "mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(10000)"
+			params.Set("mode", "ro")
+		}
+		params.Add("_pragma", "query_only(ON)")
+		params.Add("_pragma", "busy_timeout(10000)")
+		var dsn string
+		if isMemory {
+			sep := "?"
+			if strings.Contains(cleanPath, "?") {
+				sep = "&"
+			}
+			dsn = cleanPath + sep + params.Encode()
 		} else {
-			dsn = cleanPath + sep + "_pragma=query_only(ON)&_pragma=busy_timeout(10000)"
+			dsn, err = buildFileURI(cleanPath, params)
+			if err != nil {
+				return nil, err
+			}
 		}
-	} else if !isMemory {
-		if !strings.Contains(cleanPath, "?") {
-			dsn = cleanPath + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
-		} else if !strings.Contains(cleanPath, "busy_timeout") {
-			dsn = cleanPath + "&_pragma=busy_timeout(10000)"
+		d := &sqlite.Driver{}
+		d.RegisterConnectionHook(func(c sqlite.ExecQuerierContext, _ string) error {
+			return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(readOnlyAuthorizer)
+		})
+		db = sql.OpenDB(sqliteConnector{d: d, dsn: dsn})
+	} else {
+		dsn := cleanPath
+		if !isMemory {
+			if !strings.Contains(cleanPath, "?") {
+				dsn = cleanPath + "?_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)"
+			} else if !strings.Contains(cleanPath, "busy_timeout") {
+				dsn = cleanPath + "&_pragma=busy_timeout(10000)"
+			}
 		}
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
+		db, err = sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// SQLite embedded single-file storage requires serializing transactions on a single connection to eliminate SQLITE_BUSY
 	db.SetMaxOpenConns(1)

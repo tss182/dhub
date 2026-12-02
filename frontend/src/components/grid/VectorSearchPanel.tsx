@@ -729,7 +729,13 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean)
-            .map((s) => (/^-?\d+$/.test(s) ? Number(s) : s));
+            .map((s) => {
+              if (/^-?\d+$/.test(s)) {
+                const n = Number(s);
+                return Number.isSafeInteger(n) ? n : s;
+              }
+              return s;
+            });
         const body: Record<string, any> = {
           query: {
             recommend: {
@@ -758,7 +764,11 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
               if (Array.isArray(arr)) return arr;
             } catch {}
           }
-          return /^-?\d+$/.test(t) ? Number(t) : t;
+          if (/^-?\d+$/.test(t)) {
+            const n = Number(t);
+            return Number.isSafeInteger(n) ? n : t;
+          }
+          return t;
         };
         const splitContextPairs = (raw: string): string[] => {
           const pairs: string[] = [];
@@ -873,9 +883,14 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
 
       if (qdrantMode === 'formula') {
         let parsedFormula: any = { sum: ['$score'] };
-        try {
-          parsedFormula = JSON.parse(formulaExpr.trim() || '{"sum":["$score"]}');
-        } catch {}
+        const rawFormula = formulaExpr.trim();
+        if (rawFormula) {
+          try {
+            parsedFormula = JSON.parse(rawFormula);
+          } catch (e: any) {
+            throw new Error(`Invalid Formula JSON: ${e?.message || 'syntax error'}`);
+          }
+        }
         const prefetch: Record<string, any> = { query: vec, limit: k * 2 };
         if (usingName) prefetch.using = usingName;
         if (parsedFilter) prefetch.filter = parsedFilter;

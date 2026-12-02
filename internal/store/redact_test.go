@@ -30,6 +30,11 @@ func TestRedactSQLSecrets(t *testing.T) {
 		{"sqlite pragma key", "PRAGMA key = 'sqlcipher-sec'", "sqlcipher-sec"},
 		{"mongodb createUser", `db.createUser({ user: "u", pwd: "mongo-sec", roles: [] })`, "mongo-sec"},
 		{"elasticsearch user", `POST /_security/user/u { "password": "es-secret" }`, "es-secret"},
+		{"elasticsearch api key", `POST /_security/api_key { "apiKey": "es-key-123", "token": "tok-999" }`, "es-key-123"},
+		{"json secret field", `{"client_secret": "cs-xyz"}`, "cs-xyz"},
+		{"uri password", `https://admin:uri-secret@cloud.example.com:9200/_search`, "uri-secret"},
+		{"mongodb srv uri", `mongodb+srv://app:srv-pass@cluster0.mongodb.net/db`, "srv-pass"},
+		{"redis empty user uri", `rediss://:red-pass@cache.example.com:6379/0`, "red-pass"},
 		{"redis auth", "AUTH myredispass", "myredispass"},
 		{"redis acl", "ACL SETUSER alice on >acl-secret", "acl-secret"},
 	}

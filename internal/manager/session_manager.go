@@ -481,7 +481,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 			redisOpts.TLSConfig = tlsCfg
 		}
 
-		return redisdriver.NewRedisDriver(redisOpts)
+		return redisdriver.NewRedisDriverWithOptions(redisOpts, cfg.IsReadOnly)
 	case "mssql", "sqlserver":
 		if port <= 0 {
 			port = 1433
@@ -548,6 +548,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 		if cfg.SSHEnabled && origHostname != "" {
 			drv.SetHostHeader(origHostname)
 		}
+		drv.SetReadOnly(cfg.IsReadOnly)
 		return drv, nil
 	case "elasticsearch", "es":
 		baseURL, origHostname := resolveHTTPBaseURL(cfg, host, port, 9200)
@@ -562,6 +563,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 		if cfg.SSHEnabled && origHostname != "" {
 			drv.SetHostHeader(origHostname)
 		}
+		drv.SetReadOnly(cfg.IsReadOnly)
 		return drv, nil
 	case "clickhouse":
 		connStr := strings.TrimSpace(cfg.Host)
@@ -585,7 +587,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 				if tlsErr != nil {
 					return nil, tlsErr
 				}
-				return clickhouse.NewClickHouseDriverWithTLS(u.String(), tlsCfg)
+				return clickhouse.NewClickHouseDriverWithOptions(u.String(), tlsCfg, cfg.IsReadOnly)
 			}
 			tlsCfg, tlsErr := buildHTTPDriverTLSConfig(cfg, connStr, "")
 			if tlsErr != nil {
@@ -661,7 +663,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 		}
 
 		u.RawQuery = q.Encode()
-		return clickhouse.NewClickHouseDriverWithTLS(u.String(), tlsCfg)
+		return clickhouse.NewClickHouseDriverWithOptions(u.String(), tlsCfg, cfg.IsReadOnly)
 	case "oracle":
 		connStr := strings.TrimSpace(cfg.Host)
 		dbName := strings.TrimSpace(cfg.DatabaseName)
@@ -675,7 +677,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 					connStr = u.String()
 				}
 			}
-			return oracle.NewOracleDriver(connStr, dbName)
+			return oracle.NewOracleDriverWithOptions(connStr, dbName, cfg.IsReadOnly)
 		}
 		if port <= 0 {
 			port = 1521
@@ -699,17 +701,29 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 			}
 		}
 		dsn := go_ora.BuildUrl(host, port, dbName, cfg.Username, cfg.Password, urlOptions)
-		return oracle.NewOracleDriver(dsn, dbName)
+		return oracle.NewOracleDriverWithOptions(dsn, dbName, cfg.IsReadOnly)
 	default:
 		return nil, fmt.Errorf("unsupported driver: %s", cfg.Driver)
 	}
 }
 
+// ResolveSSHRemoteTarget determines the remote host and port for an SSH tunnel target.
+func ResolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
+	return resolveSSHRemoteTarget(cfg)
+}
+
 func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 	rawHost := strings.TrimSpace(cfg.Host)
+	if decodedURL, ok := decodeElasticCloudID(rawHost); ok {
+		rawHost = decodedURL
+	}
 	remoteHost := rawHost
 	remotePort := cfg.Port
-	if strings.HasPrefix(rawHost, "http://") || strings.HasPrefix(rawHost, "https://") || strings.HasPrefix(rawHost, "clickhouse://") || strings.HasPrefix(rawHost, "mongodb://") || strings.HasPrefix(rawHost, "postgres://") || strings.HasPrefix(rawHost, "postgresql://") || strings.HasPrefix(rawHost, "oracle://") {
+	if strings.HasPrefix(rawHost, "http://") || strings.HasPrefix(rawHost, "https://") ||
+		strings.HasPrefix(rawHost, "clickhouse://") || strings.HasPrefix(rawHost, "mongodb://") ||
+		strings.HasPrefix(rawHost, "mongodb+srv://") || strings.HasPrefix(rawHost, "postgres://") ||
+		strings.HasPrefix(rawHost, "postgresql://") || strings.HasPrefix(rawHost, "oracle://") ||
+		strings.HasPrefix(rawHost, "redis://") || strings.HasPrefix(rawHost, "rediss://") {
 		if u, err := url.Parse(rawHost); err == nil && u.Hostname() != "" {
 			remoteHost = u.Hostname()
 			if pStr := u.Port(); pStr != "" {
@@ -717,30 +731,46 @@ func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 					remotePort = p
 				}
 			} else if remotePort <= 0 {
-				if u.Scheme == "https" {
+				switch u.Scheme {
+				case "https":
 					remotePort = 443
-				} else if u.Scheme == "http" {
+				case "http":
 					remotePort = 80
-				} else if u.Scheme == "clickhouse" {
+				case "clickhouse":
 					remotePort = 9000
-				} else if u.Scheme == "mongodb" {
+				case "mongodb", "mongodb+srv":
 					remotePort = 27017
-				} else if u.Scheme == "postgres" || u.Scheme == "postgresql" {
+				case "postgres", "postgresql":
 					remotePort = 5432
+				case "oracle":
+					remotePort = 1521
+				case "redis", "rediss":
+					remotePort = 6379
 				}
 			}
 		}
 	}
-	if remotePort <= 0 && strings.EqualFold(strings.TrimSpace(cfg.Driver), "postgres") {
-		remotePort = 5432
-	} else if remotePort <= 0 && strings.EqualFold(strings.TrimSpace(cfg.Driver), "qdrant") {
-		remotePort = 6333
-	} else if remotePort <= 0 && strings.EqualFold(strings.TrimSpace(cfg.Driver), "clickhouse") {
-		remotePort = 9000
-	} else if remotePort <= 0 && (strings.EqualFold(strings.TrimSpace(cfg.Driver), "elasticsearch") || strings.EqualFold(strings.TrimSpace(cfg.Driver), "es")) {
-		remotePort = 9200
-	} else if remotePort <= 0 && (strings.EqualFold(strings.TrimSpace(cfg.Driver), "mongodb") || strings.EqualFold(strings.TrimSpace(cfg.Driver), "mongo")) {
-		remotePort = 27017
+	if remotePort <= 0 {
+		switch strings.ToLower(strings.TrimSpace(cfg.Driver)) {
+		case "postgres":
+			remotePort = 5432
+		case "mysql", "mariadb":
+			remotePort = 3306
+		case "mssql", "sqlserver":
+			remotePort = 1433
+		case "oracle":
+			remotePort = 1521
+		case "qdrant":
+			remotePort = 6333
+		case "clickhouse":
+			remotePort = 9000
+		case "elasticsearch", "es":
+			remotePort = 9200
+		case "mongodb", "mongo":
+			remotePort = 27017
+		case "redis":
+			remotePort = 6379
+		}
 	}
 	return remoteHost, remotePort
 }
@@ -882,7 +912,12 @@ func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver
 		clientOpts.SetReadPreference(readpref.Nearest())
 	}
 
-	return mongodb.NewMongoDBDriverWithOptions(finalURI, clientOpts)
+	drv, err := mongodb.NewMongoDBDriverWithOptions(finalURI, clientOpts)
+	if err != nil {
+		return nil, err
+	}
+	drv.SetReadOnly(cfg.IsReadOnly)
+	return drv, nil
 }
 
 func decodeElasticCloudID(raw string) (string, bool) {
@@ -943,9 +978,6 @@ func resolveHTTPBaseURL(cfg store.ConnectionConfig, host string, port, defaultPo
 				}
 				u.Host = net.JoinHostPort(host, strconv.Itoa(port))
 				return strings.TrimRight(u.String(), "/"), origHostname
-			}
-			if u.Port() == "" && port > 0 && port != 443 && port != 80 {
-				u.Host = net.JoinHostPort(origHostname, strconv.Itoa(port))
 			}
 			return strings.TrimRight(u.String(), "/"), origHostname
 		}

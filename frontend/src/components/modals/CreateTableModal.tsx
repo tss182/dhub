@@ -66,6 +66,7 @@ export interface ColumnDefinition {
   originalName?: string;
   dataType: string;
   lengthOrValues: string;
+  arraySuffix?: string;
   isPrimaryKey: boolean;
   isAutoIncrement: boolean;
   isNotNull: boolean;
@@ -515,6 +516,63 @@ const CustomTypeSelect: React.FC<CustomTypeSelectProps> = ({ value, onChange, ty
   );
 };
 
+export function parsePgColumnType(typeStr: string): { baseType: string; lengthOrValues: string; arraySuffix: string } {
+  if (!typeStr) return { baseType: 'VARCHAR', lengthOrValues: '255', arraySuffix: '' };
+  let s = typeStr.trim();
+  let arraySuffix = '';
+  const arrMatch = s.match(/((?:\[\])+)$/);
+  if (arrMatch) {
+    arraySuffix = arrMatch[1];
+    s = s.slice(0, -arraySuffix.length).trim();
+  }
+  const parenMatch = s.match(/^(.+?)\s*\(([^)]*)\)\s*(.*)$/);
+  if (parenMatch) {
+    const base = (parenMatch[1].trim() + (parenMatch[3].trim() ? ' ' + parenMatch[3].trim() : '')).toUpperCase();
+    return { baseType: base, lengthOrValues: parenMatch[2].trim(), arraySuffix };
+  }
+  return { baseType: s.toUpperCase(), lengthOrValues: '', arraySuffix };
+}
+
+export function buildPgFullType(base: string, len: string, arr = ''): string {
+  const b = base.trim().toUpperCase();
+  const l = len.trim();
+  const m = b.match(/^(TIMESTAMP|TIME)\s+(WITH|WITHOUT)\s+TIME\s+ZONE$/);
+  if (m && l) return `${m[1]}(${l}) ${m[2]} TIME ZONE${arr}`;
+  if (/^INTERVAL\b/.test(b) && l) return `${b}(${l})${arr}`;
+  return l ? `${b}(${l})${arr}` : `${b}${arr}`;
+}
+
+export function normalizePgType(typeStr: string): string {
+  let s = (typeStr || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  let arr = '';
+  const arrMatch = s.match(/((?:\[\])+)$/);
+  if (arrMatch) {
+    arr = arrMatch[1];
+    s = s.slice(0, -arr.length).trim();
+  }
+  const aliases: Record<string, string> = {
+    timestamptz: 'timestamp with time zone',
+    timestamp: 'timestamp without time zone',
+    timetz: 'time with time zone',
+    time: 'time without time zone',
+    varchar: 'character varying',
+    int: 'integer',
+    int4: 'integer',
+    int8: 'bigint',
+    int2: 'smallint',
+    float8: 'double precision',
+    float4: 'real',
+    bool: 'boolean',
+  };
+  s = aliases[s] || s;
+  s = s
+    .replace(/^timestamptz\s*\(/, 'timestamp(')
+    .replace(/^varchar\s*\(/, 'character varying(')
+    .replace(/^timestamp\s*\(([^)]+)\)\s*without time zone$/, 'timestamp($1)')
+    .replace(/^time\s*\(([^)]+)\)\s*without time zone$/, 'time($1)');
+  return `${s}${arr}`;
+}
+
 function parseColumnType(typeStr: string): { baseType: string; lengthOrValues: string } {
   if (!typeStr) return { baseType: 'VARCHAR', lengthOrValues: '255' };
   const clean = typeStr.trim();
@@ -931,8 +989,8 @@ function generateAlterSql({
       const isGenerated = kind === 'STORED';
       const upperType = col.dataType.toUpperCase();
       const isSerial = upperType === 'SERIAL' || upperType === 'BIGSERIAL' || upperType === 'SMALLSERIAL';
-      let colDef = `"${colName}" ${upperType}`;
-      if (col.lengthOrValues.trim()) colDef += `(${col.lengthOrValues.trim()})`;
+      const newFullType = buildPgFullType(col.dataType, col.lengthOrValues, col.arraySuffix || '');
+      let colDef = `"${colName}" ${newFullType}`;
 
       if (!origMatch) {
         if (isGenerated && col.defaultValue.trim()) {
@@ -951,9 +1009,8 @@ function generateAlterSql({
         if (origMatch.name !== colName) {
           statements.push(`ALTER TABLE ${tableTarget} RENAME COLUMN "${origMatch.name}" TO "${colName}";`);
         }
-        const newFullType = col.lengthOrValues.trim() ? `${upperType}(${col.lengthOrValues.trim()})` : upperType;
-        if (origMatch.dataType.toUpperCase() !== upperType && origMatch.dataType.toUpperCase() !== newFullType) {
-          statements.push(`ALTER TABLE ${tableTarget} ALTER COLUMN "${targetColName}" TYPE ${newFullType};`);
+        if (normalizePgType(origMatch.dataType) !== normalizePgType(newFullType)) {
+          statements.push(`ALTER TABLE ${tableTarget} ALTER COLUMN "${targetColName}" TYPE ${newFullType} USING "${targetColName}"::${newFullType};`);
         }
         if (origMatch.isNullable === col.isNotNull) {
           statements.push(
@@ -961,8 +1018,9 @@ function generateAlterSql({
           );
         }
         const origDef = (origMatch.defaultValue || '').trim();
+        const isSerialDefault = Boolean(origMatch.isAutoIncrement && col.isAutoIncrement && /^nextval\s*\(/i.test(origDef));
         const newDef = !isGenerated && !col.isAutoIncrement ? col.defaultValue.trim() : '';
-        if (origMatch.defaultKind !== 'IDENTITY_ALWAYS' && origMatch.defaultKind !== 'IDENTITY_BY_DEFAULT' && origMatch.defaultKind !== 'GENERATED_STORED') {
+        if (!isSerialDefault && origMatch.defaultKind !== 'IDENTITY_ALWAYS' && origMatch.defaultKind !== 'IDENTITY_BY_DEFAULT' && origMatch.defaultKind !== 'GENERATED_STORED') {
           if (origDef !== newDef) {
             if (!newDef) {
               statements.push(`ALTER TABLE ${tableTarget} ALTER COLUMN "${targetColName}" DROP DEFAULT;`);
@@ -2067,7 +2125,8 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
           setOriginalPrimaryKeys(pks);
 
           const mappedCols: ColumnDefinition[] = cols.map((col, idx) => {
-            const parsed = parseColumnType(col.dataType);
+            const pgParsed = driver === 'postgres' ? parsePgColumnType(col.dataType) : null;
+            const parsed = pgParsed ?? parseColumnType(col.dataType);
             const isMySqlFamily = driver === 'mysql' || driver === 'mariadb';
             const kind = isMySqlFamily && (col.columnKind === 'VIRTUAL' || col.columnKind === 'STORED') ? col.columnKind : undefined;
             return {
@@ -2076,6 +2135,7 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
               originalName: col.name,
               dataType: parsed.baseType,
               lengthOrValues: parsed.lengthOrValues,
+              arraySuffix: pgParsed ? pgParsed.arraySuffix : '',
               isPrimaryKey: Boolean(col.isPrimaryKey || pks.includes(col.name)),
               isAutoIncrement: Boolean(col.isAutoIncrement),
               isNotNull: !col.isNullable,

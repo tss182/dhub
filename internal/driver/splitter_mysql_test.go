@@ -62,6 +62,12 @@ func TestReadOnlyBypass_MySQLFamily(t *testing.T) {
 		{"SELECT * FROM t /*! INTO OUTFILE '/tmp/x' */", "mysql"},
 		{"SELECT * FROM t /*!50700 INTO OUTFILE '/tmp/x' */", "mysql"},
 		{"SELECT * FROM t /*M! INTO OUTFILE '/tmp/x' */", "mariadb"},
+		{"SELECT * FROM t /*m! INTO OUTFILE '/tmp/x' */", "mariadb"},
+		{"SELECT * FROM t /*m! INTO OUTFILE '/tmp/x' */", "mysql"},
+		{"SELECT * FROM t /*M! INTO OUTFILE '/tmp/x' */", "mysql"},
+		{"EXPLAIN ANALYZE REPLACE users VALUES (1, 'a')", "mysql"},
+		{"ANALYZE FORMAT=JSON REPLACE users VALUES (1, 'a')", "mariadb"},
+		{"SELECT GET_LOCK('k', 10)", "mysql"},
 		{"SELECT 1 /*M!100100; DROP TABLE t */", "mariadb"},
 		{"SELECT '--' ; DELETE FROM t", "mysql"},
 	}

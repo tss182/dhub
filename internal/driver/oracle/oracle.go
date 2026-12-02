@@ -22,6 +22,7 @@ type OracleDriver struct {
 	db        *sql.DB
 	connStr   string
 	defaultDB string
+	readOnly  bool
 
 	execMu      sync.Mutex
 	activeExecs map[string]oracleExecEntry
@@ -35,11 +36,18 @@ func (o *OracleDriver) tabSessionMgr() *driver.TabSessionManager {
 		o.tabSess = driver.NewTabSessionManager(func(string) (*sql.DB, error) {
 			return o.db, nil
 		})
+		o.tabSess.SetCleanup(func(ctx context.Context, conn *sql.Conn) {
+			_, _ = conn.ExecContext(ctx, `BEGIN DBMS_SESSION.RESET_PACKAGE; END;`)
+		})
 	})
 	return o.tabSess
 }
 
 func NewOracleDriver(connStr, defaultDB string) (*OracleDriver, error) {
+	return NewOracleDriverWithOptions(connStr, defaultDB, false)
+}
+
+func NewOracleDriverWithOptions(connStr, defaultDB string, readOnly bool) (*OracleDriver, error) {
 	db, err := sql.Open("oracle", connStr)
 	if err != nil {
 		return nil, err
@@ -56,7 +64,8 @@ func NewOracleDriver(connStr, defaultDB string) (*OracleDriver, error) {
 	return &OracleDriver{
 		db:        db,
 		connStr:   connStr,
-		defaultDB: defaultDB,
+		defaultDB: strings.TrimSpace(defaultDB),
+		readOnly:  readOnly,
 	}, nil
 }
 
@@ -687,6 +696,15 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 		}
 	}
 
+	if o.readOnly {
+		if _, roErr := conn.ExecContext(ctx, "SET TRANSACTION READ ONLY"); roErr != nil {
+			return nil, fmt.Errorf("failed to enforce read-only transaction: %w", roErr)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}()
+	}
+
 	trimmedUpper := strings.ToUpper(strings.TrimSpace(req.SQL))
 	if strings.HasPrefix(trimmedUpper, "EXPLAIN ") && !strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN") {
 		innerSQL := strings.TrimRight(strings.TrimSpace(req.SQL)[len("EXPLAIN "):], ";")
@@ -729,6 +747,9 @@ func (o *OracleDriver) CancelExecution(executionID string) (bool, error) {
 }
 
 func (o *OracleDriver) BeginTxForTab(ctx context.Context, tabID, database string) (*sql.Tx, error) {
+	if o.readOnly {
+		return nil, fmt.Errorf("connection is in read-only mode")
+	}
 	return o.tabSessionMgr().BeginTxForTab(ctx, tabID, database)
 }
 
@@ -781,10 +802,22 @@ func (o *OracleDriver) StreamQuery(ctx context.Context, req driver.QueryRequest,
 		}
 	}
 
+	if o.readOnly {
+		if _, roErr := conn.ExecContext(ctx, "SET TRANSACTION READ ONLY"); roErr != nil {
+			return fmt.Errorf("failed to enforce read-only transaction: %w", roErr)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}()
+	}
+
 	return driver.StreamQueryWithDialect(ctx, conn, req, "oracle", onRow)
 }
 
 func (o *OracleDriver) BeginTx(ctx context.Context, database string) (*sql.Tx, error) {
+	if o.readOnly {
+		return nil, fmt.Errorf("connection is in read-only mode")
+	}
 	return o.db.BeginTx(ctx, nil)
 }
 
@@ -862,6 +895,9 @@ func (o *OracleDriver) GenerateDMLPreview(database, schema, table string, change
 }
 
 func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	if o.readOnly {
+		return 0, fmt.Errorf("connection is in read-only mode")
+	}
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -28,12 +29,16 @@ func wrapSelectForPaging(stmt string, limit, offset int, dialect string) (string
 	if isMySQLFamily, _ := dialectFlags(dialect); isMySQLFamily {
 		return appendLimitMySQL(stmt, limit, offset, dialect)
 	}
-	if offset <= 0 && dialect != "clickhouse" {
+	if offset <= 0 && dialect != "clickhouse" && dialect != "oracle" {
 		return "", false
 	}
 	trimmed := strings.TrimRight(strings.TrimSpace(stmt), "; \t\r\n")
+	if dialect == "clickhouse" {
+		trimmed = strings.TrimSpace(StripLeadingComments(trimmed))
+	}
 	upper := strings.ToUpper(trimmed)
-	if !strings.HasPrefix(upper, "SELECT") {
+	isCTE := dialect == "clickhouse" && (strings.HasPrefix(upper, "WITH ") || strings.HasPrefix(upper, "WITH\t") || strings.HasPrefix(upper, "WITH\n"))
+	if !strings.HasPrefix(upper, "SELECT") && !isCTE {
 		return "", false
 	}
 	for _, kw := range []string{" LIMIT ", " OFFSET ", " FETCH ", " FOR UPDATE", " INTO ", " FORMAT ", " WITH TOTALS", "--", "/*"} {
@@ -53,7 +58,7 @@ func wrapSelectForPaging(stmt string, limit, offset int, dialect string) (string
 		}
 		return fmt.Sprintf("SELECT * FROM (%s) AS dhub_page LIMIT %d OFFSET %d%s", trimmed, limit+1, offset, settingsSuffix), true
 	}
-	if dialect == "mssql" {
+	if dialect == "mssql" || dialect == "sqlserver" {
 		if strings.Contains(upper, " TOP ") || strings.Contains(upper, " ORDER BY ") {
 			return "", false
 		}
@@ -62,6 +67,9 @@ func wrapSelectForPaging(stmt string, limit, offset int, dialect string) (string
 	if dialect == "oracle" {
 		if strings.Contains(upper, "ROWNUM") {
 			return "", false
+		}
+		if offset <= 0 {
+			return fmt.Sprintf("SELECT * FROM (%s) dhub_page FETCH NEXT %d ROWS ONLY", trimmed, limit+1), true
 		}
 		return fmt.Sprintf("SELECT * FROM (%s) dhub_page OFFSET %d ROWS FETCH NEXT %d ROWS ONLY", trimmed, offset, limit+1), true
 	}
@@ -148,7 +156,7 @@ func normalizeScannedValue(v any, dataType string, dialect string) any {
 				return formatted
 			}
 		}
-		if dialect == "sqlite" && lowerType == "blob" {
+		if dialect == "sqlite" {
 			return "0x" + hex.EncodeToString(b)
 		}
 		if dialect == "mssql" || dialect == "sqlserver" {
@@ -160,7 +168,9 @@ func normalizeScannedValue(v any, dataType string, dialect string) any {
 				return "0x" + hex.EncodeToString(b)
 			}
 		}
-		if dialect == "oracle" && (lowerType == "raw" || lowerType == "blob" || lowerType == "long raw" || lowerType == "bfile") {
+		if dialect == "oracle" && (lowerType == "raw" || lowerType == "blob" || lowerType == "long raw" ||
+			lowerType == "longraw" || lowerType == "longvarraw" || lowerType == "varraw" ||
+			lowerType == "bfile" || lowerType == "ocibloblocator" || lowerType == "ocifilelocator") {
 			return "0x" + hex.EncodeToString(b)
 		}
 		return string(b)
@@ -177,18 +187,6 @@ func normalizeScannedValue(v any, dataType string, dialect string) any {
 				}
 				return t.Format("2006-01-02 15:04:05Z07:00")
 			}
-			if lowerType == "timetz" {
-				if t.Nanosecond() != 0 {
-					return t.Format("15:04:05.999999Z07:00")
-				}
-				return t.Format("15:04:05Z07:00")
-			}
-			if lowerType == "time" {
-				if t.Nanosecond() != 0 {
-					return t.Format("15:04:05.999999")
-				}
-				return t.Format("15:04:05")
-			}
 		}
 		if dialect == "mssql" || dialect == "sqlserver" {
 			if lowerType == "datetimeoffset" {
@@ -204,13 +202,19 @@ func normalizeScannedValue(v any, dataType string, dialect string) any {
 				return t.Format("15:04:05")
 			}
 		}
-		if dialect == "oracle" && strings.Contains(lowerType, "time zone") {
+		if dialect == "oracle" && (strings.Contains(lowerType, "time zone") ||
+			strings.Contains(lowerType, "timestamptz") ||
+			strings.Contains(lowerType, "timestampltz") ||
+			strings.Contains(lowerType, "timestampeltz")) {
 			if t.Nanosecond() != 0 {
 				return t.Format("2006-01-02 15:04:05.999999Z07:00")
 			}
 			return t.Format("2006-01-02 15:04:05Z07:00")
 		}
 		if t.Nanosecond() != 0 {
+			if dialect == "clickhouse" {
+				return t.Format("2006-01-02 15:04:05.999999999")
+			}
 			return t.Format("2006-01-02 15:04:05.000000")
 		}
 		if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 &&
@@ -250,6 +254,8 @@ func normalizeScannedValue(v any, dataType string, dialect string) any {
 				return fmt.Sprintf("%d", *val)
 			}
 			return *val
+		case big.Int:
+			return val.String()
 		case fmt.Stringer:
 			return val.String()
 		}
@@ -367,7 +373,7 @@ func ExecuteStatementsWithDialect(ctx context.Context, execer QueryExecer, req Q
 			}
 
 			var extraSets []scannedResultSet
-			if isMySQLFamily {
+			if isMySQLFamily || dialect == "mssql" || dialect == "sqlserver" || dialect == "oracle" {
 				for rows.NextResultSet() {
 					nextSet, nextErr := scanRowsResultSet(rows, limit, 0, dialect)
 					if nextErr != nil {

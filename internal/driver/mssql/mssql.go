@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"dhub/internal/driver"
 	_ "github.com/microsoft/go-mssqldb"
@@ -702,9 +703,9 @@ func (m *MSSQLDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		defer conn.Close()
 	}
 
-	trimmedUpper := strings.ToUpper(strings.TrimSpace(req.SQL))
-	if strings.HasPrefix(trimmedUpper, "EXPLAIN ") {
-		innerSQL := strings.TrimSpace(req.SQL)[len("EXPLAIN "):]
+	cleanExplain := strings.TrimSpace(driver.StripLeadingComments(req.SQL))
+	if len(cleanExplain) > 7 && strings.EqualFold(cleanExplain[:7], "EXPLAIN") && unicode.IsSpace(rune(cleanExplain[7])) {
+		innerSQL := strings.TrimSpace(cleanExplain[7:])
 		if _, sErr := conn.ExecContext(ctx, "SET SHOWPLAN_XML ON"); sErr != nil {
 			return nil, fmt.Errorf("failed to enable SHOWPLAN_XML: %w", sErr)
 		}
@@ -713,6 +714,7 @@ func (m *MSSQLDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		}()
 		explainReq := req
 		explainReq.SQL = innerSQL
+		explainReq.Offset = 0
 		res, err := driver.ExecuteStatementsWithDialect(ctx, conn, explainReq, "mssql")
 		if res != nil && sessionReset {
 			res.SessionReset = true

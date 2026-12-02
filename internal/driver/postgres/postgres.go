@@ -48,6 +48,9 @@ type PostgresDriver struct {
 func (p *PostgresDriver) tabSessionMgr() *driver.TabSessionManager {
 	p.tabSessOnce.Do(func() {
 		p.tabSess = driver.NewTabSessionManager(p.dbFor)
+		p.tabSess.SetCleanup(func(ctx context.Context, conn *sql.Conn) {
+			_, _ = conn.ExecContext(ctx, "DISCARD ALL")
+		})
 	})
 	return p.tabSess
 }
@@ -995,7 +998,7 @@ func (p *PostgresDriver) Execute(ctx context.Context, req driver.QueryRequest) (
 	}
 
 	if req.Schema != "" && req.Schema != "main" {
-		if _, sErr := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s, public`, quoteIdent(req.Schema))); sErr != nil {
+		if sErr := setSchemaSearchPath(ctx, conn, req.Schema); sErr != nil {
 			return nil, fmt.Errorf("failed to set search_path to %q: %w", req.Schema, sErr)
 		}
 		if req.TabID == "" {
@@ -1077,7 +1080,7 @@ func (p *PostgresDriver) StreamQuery(ctx context.Context, req driver.QueryReques
 	defer conn.Close()
 
 	if req.Schema != "" && req.Schema != "main" {
-		if _, sErr := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s, public`, quoteIdent(req.Schema))); sErr != nil {
+		if sErr := setSchemaSearchPath(ctx, conn, req.Schema); sErr != nil {
 			return fmt.Errorf("failed to set search_path to %q: %w", req.Schema, sErr)
 		}
 		defer func() {
@@ -1086,6 +1089,28 @@ func (p *PostgresDriver) StreamQuery(ctx context.Context, req driver.QueryReques
 	}
 
 	return driver.StreamQueryWithDialect(ctx, conn, req, "postgres", onRow)
+}
+
+// setSchemaSearchPath prepends schema to the existing session search_path without dropping
+// database-level schemas such as extensions or public.
+func setSchemaSearchPath(ctx context.Context, conn *sql.Conn, schema string) error {
+	var curPath string
+	if err := conn.QueryRowContext(ctx, `SELECT current_setting('search_path')`).Scan(&curPath); err != nil {
+		_, execErr := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s, public`, quoteIdent(schema)))
+		return execErr
+	}
+	qSchema := quoteIdent(schema)
+	var parts []string
+	parts = append(parts, qSchema)
+	for _, raw := range strings.Split(curPath, ",") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.EqualFold(trimmed, schema) || strings.EqualFold(trimmed, qSchema) {
+			continue
+		}
+		parts = append(parts, trimmed)
+	}
+	_, err := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s`, strings.Join(parts, ", ")))
+	return err
 }
 
 func (p *PostgresDriver) BeginTx(ctx context.Context, database string) (*sql.Tx, error) {

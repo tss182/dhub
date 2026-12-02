@@ -387,7 +387,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 								if dstDriverType == "mssql" || dstDriverType == "sqlserver" {
 									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD %s %s %s%s;", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, nullStr, defClause))
 								} else if dstDriverType == "oracle" {
-									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD (%s %s %s%s);", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, nullStr, defClause))
+									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD (%s %s%s %s);", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, defClause, nullStr))
 								} else {
 									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s %s%s;", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, nullStr, defClause))
 								}

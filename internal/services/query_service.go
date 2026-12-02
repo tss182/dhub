@@ -74,29 +74,28 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 		if unsafeStmt, isSafe := driver.ValidateReadOnlyScript(req.SQL, drvLower); !isSafe {
 			errMsg := fmt.Sprintf("execution blocked: connection %q is configured as read-only (statement: %s)", cfg.Name, driver.TruncateSQL(unsafeStmt, 60))
 			q.emitStatus(req.ExecutionID, "error", errMsg)
-			_ = q.store.RecordQueryHistory(store.QueryHistoryEntry{
-				ConnectionID: req.ConnectionID,
-				DatabaseName: req.Database,
-				SchemaName:   req.Schema,
-				SQLText:      req.SQL,
-				DurationMs:   0,
-				RowsAffected: 0,
-				Status:       "error",
-				ErrorMessage: errMsg,
-			})
+			if !req.SkipHistory {
+				_ = q.store.RecordQueryHistory(store.QueryHistoryEntry{
+					ConnectionID: req.ConnectionID,
+					DatabaseName: req.Database,
+					SchemaName:   req.Schema,
+					SQLText:      req.SQL,
+					DurationMs:   0,
+					RowsAffected: 0,
+					Status:       "error",
+					ErrorMessage: errMsg,
+				})
+			}
 			return nil, fmt.Errorf("%s", errMsg)
 		}
 	}
 
 	if cfg != nil {
 		drvLower := strings.ToLower(strings.TrimSpace(cfg.Driver))
-		if drvLower == "qdrant" || drvLower == "elasticsearch" || drvLower == "es" {
+		if drvLower == "qdrant" {
 			cleanUpper := strings.ToUpper(strings.TrimSpace(driver.StripLeadingComments(req.SQL)))
 			if strings.HasPrefix(cleanUpper, "EXPLAIN ") || cleanUpper == "EXPLAIN" {
 				errMsg := "EXPLAIN is not supported by Qdrant; use Vector Search or REST Query stats instead"
-				if drvLower == "elasticsearch" || drvLower == "es" {
-					errMsg = "SQL EXPLAIN is not supported by Elasticsearch; use GET /<index>/_validate/query?explain=true or profile:true in POST /<index>/_search"
-				}
 				q.emitStatus(req.ExecutionID, "error", errMsg)
 				return nil, fmt.Errorf("%s", errMsg)
 			}
@@ -121,7 +120,15 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if req.TimeoutSeconds < 0 {
+		ctx, cancel = context.WithCancel(context.Background())
+	} else if req.TimeoutSeconds > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(req.TimeoutSeconds)*time.Second)
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
+	}
 	q.mu.Lock()
 	q.runningOps[req.ExecutionID] = runningOp{cancel: cancel, connectionID: req.ConnectionID}
 	q.mu.Unlock()
@@ -433,6 +440,11 @@ func (q *QueryService) Savepoint(tabID, name string) error {
 		savepointSQL = fmt.Sprintf("SAVEPOINT `%s`", strings.ReplaceAll(name, "`", "``"))
 	case "mssql", "sqlserver":
 		savepointSQL = fmt.Sprintf("SAVE TRANSACTION [%s]", strings.ReplaceAll(name, "]", "]]"))
+	case "oracle":
+		if !isValidOracleSavepoint(name) {
+			return fmt.Errorf("invalid Oracle savepoint name %q: must start with a letter and contain only letters, digits, _, $, #", name)
+		}
+		savepointSQL = fmt.Sprintf("SAVEPOINT %s", name)
 	default:
 		savepointSQL = fmt.Sprintf(`SAVEPOINT "%s"`, strings.ReplaceAll(name, `"`, `""`))
 	}
@@ -461,6 +473,11 @@ func (q *QueryService) RollbackToSavepoint(tabID, name string) error {
 		rollbackSQL = fmt.Sprintf("ROLLBACK TO SAVEPOINT `%s`", strings.ReplaceAll(name, "`", "``"))
 	case "mssql", "sqlserver":
 		rollbackSQL = fmt.Sprintf("ROLLBACK TRANSACTION [%s]", strings.ReplaceAll(name, "]", "]]"))
+	case "oracle":
+		if !isValidOracleSavepoint(name) {
+			return fmt.Errorf("invalid Oracle savepoint name %q: must start with a letter and contain only letters, digits, _, $, #", name)
+		}
+		rollbackSQL = fmt.Sprintf("ROLLBACK TO SAVEPOINT %s", name)
 	default:
 		rollbackSQL = fmt.Sprintf(`ROLLBACK TO SAVEPOINT "%s"`, strings.ReplaceAll(name, `"`, `""`))
 	}
@@ -473,6 +490,26 @@ func (q *QueryService) RollbackToSavepoint(tabID, name string) error {
 	}
 	q.mu.Unlock()
 	return nil
+}
+
+func isValidOracleSavepoint(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		isExtra := c == '_' || c == '$' || c == '#'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit && !isExtra {
+			return false
+		}
+	}
+	return true
 }
 
 // CleanupConnectionTransactions rolls back and removes all open manual transactions for a connection.
