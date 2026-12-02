@@ -47,8 +47,9 @@ export function formatSqlLiteral(val: any, dataType?: string, driver?: string): 
   return `'${str.replace(/'/g, "''")}'`;
 }
 
-export function getColumnInputType(dataType?: string): 'date' | 'datetime-local' | 'time' | 'text' {
+export function getColumnInputType(dataType?: string, driver?: string): 'date' | 'datetime-local' | 'time' | 'text' {
   if (!dataType) return 'text';
+  const drv = (driver || '').toLowerCase();
   // Unwrap ClickHouse LowCardinality(...) / Nullable(...) wrappers before parsing
   let unwrapped = dataType.trim();
   while (
@@ -70,6 +71,15 @@ export function getColumnInputType(dataType?: string): 'date' | 'datetime-local'
   }
   const { baseType } = parseColumnTypeDetails(unwrapped);
   const upper = baseType.toUpperCase();
+
+  // MongoDB Date/Timestamp must remain text to preserve RFC3339Nano milliseconds, Z, and Timestamp(t, i)
+  if (drv === 'mongodb' && (upper === 'DATE' || upper === 'TIMESTAMP')) {
+    return 'text';
+  }
+  // Oracle DATE always includes HH24:MI:SS
+  if (drv === 'oracle' && upper === 'DATE') {
+    return 'datetime-local';
+  }
 
   if (upper === 'DATE' || upper === 'DATE32') {
     return 'date';

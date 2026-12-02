@@ -248,6 +248,9 @@ func (p *PostgresDriver) CloseDatabasePool(database string) {
 	if database == "" || database == p.defaultDB {
 		return
 	}
+	if p.tabSess != nil {
+		p.tabSess.CloseSessionsForDatabase(database)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pool, ok := p.pools[database]; ok {

@@ -63,6 +63,8 @@ export const QdrantPointModal: React.FC<QdrantPointModalProps> = ({
   const [embedTargetCol, setEmbedTargetCol] = useState('');
   const [embedText, setEmbedText] = useState('');
   const [isEmbedding, setIsEmbedding] = useState(false);
+  const [isLoadingFullPoint, setIsLoadingFullPoint] = useState(false);
+  const [loadPointFailed, setLoadPointFailed] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -102,6 +104,8 @@ export const QdrantPointModal: React.FC<QdrantPointModalProps> = ({
 
       // Fetch full point from Qdrant so hidden columns / omitted projections are preserved on PUT overwrite
       if (rawIdStr && connectionId && collectionName) {
+        setLoadPointFailed(false);
+        setIsLoadingFullPoint(true);
         QueryService.ExecuteQuery({
           connectionId,
           database,
@@ -112,7 +116,13 @@ export const QdrantPointModal: React.FC<QdrantPointModalProps> = ({
           offset: 0,
         })
           .then((res) => {
-            if (cancelled || res?.error || !res?.rows?.[0] || !res?.columns) return;
+            if (cancelled) return;
+            if (res?.error) {
+              setLoadPointFailed(true);
+              setError(`Failed to load full point (${res.error}); saving disabled to avoid overwriting hidden payload fields.`);
+              return;
+            }
+            if (!res?.rows?.[0] || !res?.columns) return;
             const fullCols = res.columns;
             const fullRow = res.rows[0];
             const fullPayload: Record<string, any> = {};
@@ -131,7 +141,15 @@ export const QdrantPointModal: React.FC<QdrantPointModalProps> = ({
             setVectorInputs(fullVecs);
             setPayloadJson(JSON.stringify(fullPayload, null, 2));
           })
-          .catch(() => {});
+          .catch((e: any) => {
+            if (!cancelled) {
+              setLoadPointFailed(true);
+              setError(`Failed to load full point (${e?.message || String(e)}); saving disabled to avoid overwriting hidden payload fields.`);
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setIsLoadingFullPoint(false);
+          });
       }
       return () => {
         cancelled = true;
@@ -517,11 +535,11 @@ export const QdrantPointModal: React.FC<QdrantPointModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || isLoadingFullPoint || loadPointFailed}
               className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium cursor-pointer"
             >
-              {isSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{mode === 'insert' ? 'Insert Point' : 'Save Point'}</span>
+              {(isSaving || isLoadingFullPoint) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{isLoadingFullPoint ? 'Loading...' : mode === 'insert' ? 'Insert Point' : 'Save Point'}</span>
             </button>
           </div>
         </form>

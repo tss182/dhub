@@ -79,6 +79,22 @@ export const COPY_FORMAT_LABELS: Record<CopyFormat, string> = COPY_FORMAT_OPTION
   {} as Record<CopyFormat, string>
 );
 
+export function filterCopyFormatOptions(
+  isQdrant = false,
+  isElasticsearch = false,
+  isMongo = false
+): CopyFormatOption[] {
+  return COPY_FORMAT_OPTIONS.filter((opt) =>
+    isQdrant
+      ? !opt.id.startsWith('sql_') && opt.id !== 'pg_copy' && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
+      : isElasticsearch
+      ? !opt.id.startsWith('sql_') && opt.id !== 'pg_copy' && opt.id !== 'qdrant_upsert' && !opt.id.startsWith('mongo_')
+      : isMongo
+      ? !opt.id.startsWith('sql_') && opt.id !== 'pg_copy' && opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk'
+      : opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
+  );
+}
+
 export const CopyFormatSelector: React.FC<{
   className?: string;
   isQdrant?: boolean;
@@ -128,15 +144,7 @@ export const CopyFormatSelector: React.FC<{
           <div className="px-2 py-1 text-[9px] font-semibold uppercase tracking-wider text-zinc-500 border-b border-[#272932] mb-1">
             Copy Format
           </div>
-          {COPY_FORMAT_OPTIONS.filter((opt) =>
-            isQdrant
-              ? !opt.id.startsWith('sql_') && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
-              : isElasticsearch
-              ? !opt.id.startsWith('sql_') && opt.id !== 'qdrant_upsert' && !opt.id.startsWith('mongo_')
-              : isMongo
-              ? !opt.id.startsWith('sql_') && opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk'
-              : opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
-          ).map((opt) => (
+          {filterCopyFormatOptions(isQdrant, isElasticsearch, isMongo).map((opt) => (
             <button
               key={opt.id}
               type="button"

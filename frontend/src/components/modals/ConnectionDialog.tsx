@@ -293,7 +293,8 @@ export const ConnectionDialog: React.FC = () => {
       setPort(6333);
       setUsername('');
       setDatabaseName('default');
-      setSslMode('disable');
+      const hLower = host.trim().toLowerCase();
+      setSslMode(hLower.startsWith('https://') || hLower.includes('.cloud.qdrant.io') ? 'verify-full' : 'disable');
     } else if (d === 'elasticsearch') {
       setPort(9200);
       if (!username || username === 'postgres' || username === 'root' || username === 'sa') {

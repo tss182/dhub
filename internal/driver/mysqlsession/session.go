@@ -71,7 +71,7 @@ func NewWithInitSQL(dsn, defaultDB, dialect string, readOnly bool, initSQL strin
 		return nil, err
 	}
 	sessionPool.SetMaxOpenConns(defaultMaxSessions + 4)
-	sessionPool.SetMaxIdleConns(2)
+	sessionPool.SetMaxIdleConns(0)
 	sessionPool.SetConnMaxIdleTime(defaultIdleTimeout)
 	sessionPool.SetConnMaxLifetime(30 * time.Minute)
 

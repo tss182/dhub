@@ -102,14 +102,29 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 		}
 	}
 
+	drvDialect := ""
+	if cfg != nil {
+		drvDialect = strings.ToLower(strings.TrimSpace(cfg.Driver))
+	}
+
 	var activeTxSession *TxSession
+	q.mu.Lock()
 	if req.TabID != "" {
-		q.mu.Lock()
 		if sess := q.activeTx[req.TabID]; sess != nil && sess.ConnectionID == req.ConnectionID {
 			activeTxSession = sess
 		}
-		q.mu.Unlock()
 	}
+	if activeTxSession == nil && drvDialect == "sqlite" {
+		for otherTab, sess := range q.activeTx {
+			if sess != nil && sess.ConnectionID == req.ConnectionID && otherTab != req.TabID {
+				q.mu.Unlock()
+				errMsg := "SQLite uses a single connection: commit or rollback the active transaction in the other tab before executing queries"
+				q.emitStatus(req.ExecutionID, "error", errMsg)
+				return nil, fmt.Errorf("%s", errMsg)
+			}
+		}
+	}
+	q.mu.Unlock()
 
 	var drv driver.DatabaseDriver
 	if activeTxSession == nil {
@@ -146,10 +161,6 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 	var res *driver.QueryResult
 	var execErr error
 
-	drvDialect := ""
-	if cfg != nil {
-		drvDialect = strings.ToLower(strings.TrimSpace(cfg.Driver))
-	}
 	isMySQLFamily := drvDialect == "mysql" || drvDialect == "mariadb"
 
 	if activeTxSession != nil {
@@ -158,6 +169,14 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 				switch driver.ClassifyMySQLStatement(stmt) {
 				case driver.StmtCommit, driver.StmtRollback, driver.StmtBegin:
 					errMsg := "manual transaction is active: use the Commit / Rollback controls instead of SQL COMMIT, ROLLBACK, or BEGIN"
+					q.emitStatus(req.ExecutionID, "error", errMsg)
+					return nil, fmt.Errorf("%s", errMsg)
+				}
+			}
+		} else if drvDialect == "oracle" {
+			for _, stmt := range driver.SplitStatementsForDialect(req.SQL, drvDialect) {
+				if isOracleManualTxControl(stmt) {
+					errMsg := "manual transaction is active: use the Commit / Rollback controls instead of SQL COMMIT, ROLLBACK, or SET TRANSACTION"
 					q.emitStatus(req.ExecutionID, "error", errMsg)
 					return nil, fmt.Errorf("%s", errMsg)
 				}
@@ -196,6 +215,12 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 			if isMySQLFamily && res != nil {
 				for _, r := range res.Results {
 					if r.Error == "" && driver.ClassifyMySQLStatement(r.SQL) == driver.StmtImplicitCommit {
+						implicitCommitted = true
+					}
+				}
+			} else if drvDialect == "oracle" && res != nil {
+				for _, r := range res.Results {
+					if r.Error == "" && isOracleDDLImplicitCommit(r.SQL) {
 						implicitCommitted = true
 					}
 				}
@@ -490,6 +515,34 @@ func (q *QueryService) RollbackToSavepoint(tabID, name string) error {
 	}
 	q.mu.Unlock()
 	return nil
+}
+
+func isOracleManualTxControl(stmt string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(driver.StripLeadingComments(stmt)))
+	if upper == "COMMIT" || strings.HasPrefix(upper, "COMMIT ") || strings.HasPrefix(upper, "COMMIT\t") {
+		return true
+	}
+	if (upper == "ROLLBACK" || strings.HasPrefix(upper, "ROLLBACK ") || strings.HasPrefix(upper, "ROLLBACK\t")) &&
+		!strings.Contains(upper, " TO ") {
+		return true
+	}
+	if strings.HasPrefix(upper, "SET TRANSACTION") {
+		return true
+	}
+	return false
+}
+
+func isOracleDDLImplicitCommit(stmt string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(driver.StripLeadingComments(stmt)))
+	for _, kw := range []string{"CREATE ", "DROP ", "TRUNCATE ", "RENAME ", "GRANT ", "REVOKE ", "COMMENT ", "FLASHBACK ", "PURGE "} {
+		if strings.HasPrefix(upper, kw) {
+			return true
+		}
+	}
+	if strings.HasPrefix(upper, "ALTER ") && !strings.HasPrefix(upper, "ALTER SESSION") && !strings.HasPrefix(upper, "ALTER SYSTEM") {
+		return true
+	}
+	return false
 }
 
 func isValidOracleSavepoint(name string) bool {

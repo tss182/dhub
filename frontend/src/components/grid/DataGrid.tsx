@@ -1050,7 +1050,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     if (!isCellEditable(rowIndex, colIndex)) return;
     const col = columns[colIndex];
     if (!col) return;
-    const inputType = getColumnInputType(col?.dataType);
+    const inputType = getColumnInputType(col?.dataType, driver);
     isFirstEditRenderRef.current = true;
     setEditingCell({ rowIndex, colIndex });
     if (initialVal !== undefined) {
@@ -1198,7 +1198,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   }, [isColVirtualized, firstVColIdx, lastVColIdx, frozenColIndices, scrollableColIndices]);
 
   const colInputTypes = useMemo(
-    () => columns.map((col) => getColumnInputType(col.dataType)),
+    () => columns.map((col) => getColumnInputType(col.dataType, driver)),
     [columns]
   );
 
@@ -1386,7 +1386,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       return;
     }
 
-    const inputType = getColumnInputType(col.dataType);
+    const inputType = getColumnInputType(col.dataType, driver);
     const isJsonEngine = isQdrant || isElasticsearch;
     let finalVal: unknown = isJsonEngine ? editVal : normalizeDateCommitValue(editVal, inputType);
     if (isJsonEngine && typeof editVal === 'string') {

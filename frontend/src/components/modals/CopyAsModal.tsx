@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, X } from 'lucide-react';
 import { CopyFormat } from '../../stores/useSettingsStore';
-import { COPY_FORMAT_OPTIONS } from '../grid/CopyFormatSelector';
+import { filterCopyFormatOptions } from '../grid/CopyFormatSelector';
 
 interface CopyAsModalProps {
   isOpen: boolean;
@@ -26,15 +26,7 @@ export const CopyAsModal: React.FC<CopyAsModalProps> = ({
 }) => {
   const [selectedFormat, setSelectedFormat] = useState<CopyFormat>(defaultFormat);
 
-  const visibleOptions = COPY_FORMAT_OPTIONS.filter((opt) =>
-    isQdrant
-      ? !opt.id.startsWith('sql_') && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
-      : isElasticsearch
-      ? !opt.id.startsWith('sql_') && opt.id !== 'qdrant_upsert' && !opt.id.startsWith('mongo_')
-      : isMongo
-      ? !opt.id.startsWith('sql_') && opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk'
-      : opt.id !== 'qdrant_upsert' && opt.id !== 'es_bulk' && !opt.id.startsWith('mongo_')
-  );
+  const visibleOptions = filterCopyFormatOptions(isQdrant, isElasticsearch, isMongo);
 
   useEffect(() => {
     if (isOpen) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -222,6 +223,32 @@ func (m *TabSessionManager) CloseSession(tabID string) {
 	}
 	e.inTx = false
 	e.mu.Unlock()
+}
+
+// CloseSessionsForDatabase closes all pinned tab connections targeting database (e.g. before DROP DATABASE).
+func (m *TabSessionManager) CloseSessionsForDatabase(database string) {
+	database = strings.TrimSpace(database)
+	if database == "" {
+		return
+	}
+	m.mu.Lock()
+	var matched []*tabConnEntry
+	for k, e := range m.sessions {
+		if strings.EqualFold(e.db, database) {
+			matched = append(matched, e)
+			delete(m.sessions, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, e := range matched {
+		e.mu.Lock()
+		if e.conn != nil {
+			m.closeConn(e.conn)
+			e.conn = nil
+		}
+		e.inTx = false
+		e.mu.Unlock()
+	}
 }
 
 // CloseAll closes all pinned tab connections.

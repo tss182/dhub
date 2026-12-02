@@ -3,6 +3,7 @@ package oracle
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -906,6 +907,14 @@ func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table
 
 	prefix := qualifiedName(schema, table)
 
+	// Best-effort column type lookup for hex BLOB/RAW & DATE/TIMESTAMP coercion.
+	colTypes := make(map[string]string)
+	if st, stErr := o.GetTableStructure(ctx, database, schema, table); stErr == nil && st != nil {
+		for _, col := range st.Columns {
+			colTypes[strings.ToUpper(col.Name)] = strings.ToUpper(col.DataType)
+		}
+	}
+
 	var totalAffected int64
 	for _, c := range changes {
 		switch c.Type {
@@ -918,9 +927,13 @@ func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table
 			vals := []any{}
 			idx := 1
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceOracleBindValue(colTypes[strings.ToUpper(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				cols = append(cols, quoteIdent(k))
 				placeholders = append(placeholders, fmt.Sprintf(":%d", idx))
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 				idx++
 			}
 			stmt := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`, prefix, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
@@ -941,8 +954,12 @@ func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table
 			vals := []any{}
 			idx := 1
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceOracleBindValue(colTypes[strings.ToUpper(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				sets = append(sets, fmt.Sprintf(`%s = :%d`, quoteIdent(k), idx))
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 				idx++
 			}
 			where := []string{}
@@ -950,8 +967,12 @@ func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table
 				if c.PrimaryKey[k] == nil {
 					where = append(where, fmt.Sprintf(`%s IS NULL`, quoteIdent(k)))
 				} else {
+					coercedPK, cErr := coerceOracleBindValue(colTypes[strings.ToUpper(k)], c.PrimaryKey[k])
+					if cErr != nil {
+						return 0, fmt.Errorf("primary key %q: %w", k, cErr)
+					}
 					where = append(where, fmt.Sprintf(`%s = :%d`, quoteIdent(k), idx))
-					vals = append(vals, c.PrimaryKey[k])
+					vals = append(vals, coercedPK)
 					idx++
 				}
 			}
@@ -998,4 +1019,45 @@ func (o *OracleDriver) ApplyChanges(ctx context.Context, database, schema, table
 		return 0, err
 	}
 	return totalAffected, nil
+}
+
+func coerceOracleBindValue(colType string, val any) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	s, ok := val.(string)
+	if !ok {
+		return val, nil
+	}
+	trimmed := strings.TrimSpace(s)
+	if colType == "BLOB" || colType == "RAW" || colType == "LONG RAW" {
+		if strings.HasPrefix(trimmed, "0x") || strings.HasPrefix(trimmed, "0X") {
+			b, err := hex.DecodeString(trimmed[2:])
+			if err != nil {
+				return nil, fmt.Errorf("invalid hex literal: %w", err)
+			}
+			return b, nil
+		}
+		return val, nil
+	}
+	if colType == "DATE" || strings.HasPrefix(colType, "TIMESTAMP") {
+		if trimmed == "" {
+			return nil, nil
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+			"2006-01-02T15:04:05",
+			"2006-01-02",
+		} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				return t, nil
+			}
+		}
+	}
+	return val, nil
 }
