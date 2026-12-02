@@ -102,8 +102,42 @@ OutFile "..\..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe"
 ShowInstDetails hide
 ShowUnInstDetails hide
 
+!macro CheckAndCloseRunningApp
+    _check_running_loop:
+    nsExec::Exec '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${PRODUCT_EXECUTABLE}" /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXECUTABLE}"'
+    Pop $0
+    ${If} $0 == 0
+        IfSilent _force_close_silent _prompt_force_close
+        _prompt_force_close:
+            MessageBox MB_YESNO|MB_ICONEXCLAMATION "${INFO_PRODUCTNAME} is currently running.$\r$\n$\r$\nSetup needs to close ${INFO_PRODUCTNAME} before continuing.$\r$\n$\r$\nDo you want to force close ${INFO_PRODUCTNAME} now?" IDYES _force_close IDNO _abort_running
+        _force_close_silent:
+        _force_close:
+            nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}" /T'
+            Pop $1
+            Sleep 800
+            nsExec::Exec '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${PRODUCT_EXECUTABLE}" /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXECUTABLE}"'
+            Pop $0
+            ${If} $0 == 0
+                IfSilent _abort_running_silent
+                MessageBox MB_RETRYCANCEL|MB_ICONSTOP "Failed to close ${INFO_PRODUCTNAME}. Please close it manually and click Retry." IDRETRY _check_running_loop IDCANCEL _abort_running
+            ${EndIf}
+            Goto _done_running_check
+        _abort_running_silent:
+            SetErrorLevel 1
+            Abort
+        _abort_running:
+            Quit
+    ${EndIf}
+    _done_running_check:
+!macroend
+
 Function .onInit
     !insertmacro wails.checkArchitecture
+    !insertmacro CheckAndCloseRunningApp
+FunctionEnd
+
+Function un.onInit
+    !insertmacro CheckAndCloseRunningApp
 FunctionEnd
 
 Section "Install"
