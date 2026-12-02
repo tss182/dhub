@@ -69,8 +69,23 @@ func (r *RedisDriver) ServerVersion(ctx context.Context) (string, error) {
 }
 
 func (r *RedisDriver) ListDatabases(ctx context.Context) ([]string, error) {
-	var dbs []string
-	for i := 0; i < 16; i++ {
+	count := 16
+	if cfg, err := r.client.ConfigGet(ctx, "databases").Result(); err == nil {
+		if raw, ok := cfg["databases"]; ok {
+			if n, nErr := strconv.Atoi(strings.TrimSpace(raw)); nErr == nil && n > 0 {
+				if n > 256 {
+					n = 256
+				}
+				count = n
+			}
+		}
+	} else if info, iErr := r.client.Info(ctx, "cluster").Result(); iErr == nil {
+		if strings.Contains(info, "cluster_enabled:1") {
+			count = 1
+		}
+	}
+	dbs := make([]string, 0, count)
+	for i := 0; i < count; i++ {
 		dbs = append(dbs, fmt.Sprintf("db%d", i))
 	}
 	return dbs, nil
