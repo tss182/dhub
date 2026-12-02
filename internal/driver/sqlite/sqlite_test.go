@@ -397,3 +397,26 @@ func TestReadOnlyRejectsWrites(t *testing.T) {
 		t.Fatalf("unexpected vacuum db file created: %s", vPath)
 	}
 }
+
+func TestSQLiteBlobRoundTrip(t *testing.T) {
+	drv := newTestDriver(t)
+	ctx := context.Background()
+	if _, err := drv.Execute(ctx, driver.QueryRequest{SQL: `CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)`}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := drv.ApplyChanges(ctx, "main", "main", "blobs", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"id": 1, "data": "0xdeadbeef"}},
+	}); err != nil {
+		t.Fatalf("insert blob: %v", err)
+	}
+	res, err := drv.Execute(ctx, driver.QueryRequest{SQL: `SELECT typeof(data), data FROM blobs WHERE id = 1`})
+	if err != nil || res.Error != "" || len(res.Rows) != 1 {
+		t.Fatalf("select blob failed: res=%+v err=%v", res, err)
+	}
+	if res.Rows[0][0] != "blob" {
+		t.Fatalf("expected typeof(data)='blob', got %#v", res.Rows[0][0])
+	}
+	if res.Rows[0][1] != "0xdeadbeef" {
+		t.Fatalf("expected data='0xdeadbeef', got %#v", res.Rows[0][1])
+	}
+}

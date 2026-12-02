@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	sqldriver "database/sql/driver"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -564,7 +565,37 @@ func (s *SQLiteDriver) GenerateDMLPreview(database, schema, table string, change
 	return statements, nil
 }
 
+func coerceSQLiteBindValue(colType string, val any) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	s, ok := val.(string)
+	if !ok {
+		return val, nil
+	}
+	upperType := strings.ToUpper(colType)
+	if strings.Contains(upperType, "BLOB") || strings.Contains(upperType, "BINARY") || strings.Contains(upperType, "BYTEA") {
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "0x") || strings.HasPrefix(trimmed, "0X") {
+			b, err := hex.DecodeString(trimmed[2:])
+			if err != nil {
+				return nil, fmt.Errorf("invalid hex literal: %w", err)
+			}
+			return b, nil
+		}
+	}
+	return val, nil
+}
+
 func (s *SQLiteDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
+	// Best-effort column type lookup for BLOB hex round-trip before opening write tx.
+	colTypes := make(map[string]string)
+	if st, stErr := s.GetTableStructure(ctx, database, schema, table); stErr == nil && st != nil {
+		for _, col := range st.Columns {
+			colTypes[strings.ToLower(col.Name)] = col.DataType
+		}
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -580,9 +611,13 @@ func (s *SQLiteDriver) ApplyChanges(ctx context.Context, database, schema, table
 			placeholders := []string{}
 			vals := []any{}
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceSQLiteBindValue(colTypes[strings.ToLower(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				cols = append(cols, quoteIdent(k))
 				placeholders = append(placeholders, "?")
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 			}
 			stmt := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`, qTable, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
 			if len(cols) == 0 {
@@ -594,7 +629,7 @@ func (s *SQLiteDriver) ApplyChanges(ctx context.Context, database, schema, table
 			}
 			ra, _ := res.RowsAffected()
 			if ra != 1 {
-				return 0, fmt.Errorf("delete affected %d rows (expected 1); row may have changed or been deleted", ra)
+				return 0, fmt.Errorf("insert affected %d rows (expected 1)", ra)
 			}
 			totalAffected += ra
 		case "update":
@@ -607,8 +642,12 @@ func (s *SQLiteDriver) ApplyChanges(ctx context.Context, database, schema, table
 			sets := []string{}
 			vals := []any{}
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceSQLiteBindValue(colTypes[strings.ToLower(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				sets = append(sets, fmt.Sprintf(`%s = ?`, quoteIdent(k)))
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 			}
 			where := []string{}
 			for _, k := range sortedKeys(c.PrimaryKey) {
