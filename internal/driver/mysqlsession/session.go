@@ -491,6 +491,19 @@ func (m *Manager) CancelExecution(executionID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := m.metaPool.ExecContext(ctx, fmt.Sprintf("KILL QUERY %d", connID))
+	if err != nil {
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "1094") || strings.Contains(errLower, "unknown thread id") {
+			return true, nil
+		}
+		if strings.Contains(errLower, "1095") || strings.Contains(errLower, "access denied") || strings.Contains(errLower, "not owner") {
+			if _, rdsErr := m.metaPool.ExecContext(ctx, "CALL mysql.rds_kill_query(?)", connID); rdsErr == nil {
+				return true, nil
+			} else if strings.Contains(strings.ToLower(rdsErr.Error()), "1094") {
+				return true, nil
+			}
+		}
+	}
 	return true, err
 }
 

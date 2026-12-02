@@ -501,9 +501,17 @@ func quoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
+func qualifySQLiteTable(schema, table string) string {
+	schema = strings.TrimSpace(schema)
+	if schema != "" && !strings.EqualFold(schema, "main") {
+		return quoteIdent(schema) + "." + quoteIdent(table)
+	}
+	return quoteIdent(table)
+}
+
 func (s *SQLiteDriver) GenerateDMLPreview(database, schema, table string, changes []driver.RowChange) ([]string, error) {
 	var statements []string
-	qTable := quoteIdent(table)
+	qTable := qualifySQLiteTable(schema, table)
 	for _, c := range changes {
 		switch c.Type {
 		case "insert":
@@ -563,7 +571,7 @@ func (s *SQLiteDriver) ApplyChanges(ctx context.Context, database, schema, table
 	}
 	defer tx.Rollback()
 
-	qTable := quoteIdent(table)
+	qTable := qualifySQLiteTable(schema, table)
 	var totalAffected int64
 	for _, c := range changes {
 		switch c.Type {
