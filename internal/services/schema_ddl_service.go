@@ -58,6 +58,9 @@ func (s *SchemaService) GetDatabaseDDL(connectionID, database, schema string) (s
 	}
 	sb.WriteString(fmt.Sprintf("-- Date:     %s\n", time.Now().Format("2006-01-02 15:04:05")))
 	sb.WriteString("-- ============================================================\n\n")
+	if driverName == "mysql" || driverName == "mariadb" {
+		sb.WriteString("SET FOREIGN_KEY_CHECKS = 0;\n\n")
+	}
 
 	objectCount := 0
 	for _, sch := range schemas {
@@ -92,9 +95,11 @@ func (s *SchemaService) GetDatabaseDDL(connectionID, database, schema string) (s
 			}
 		}
 
-		// Cache table structures and topologically sort tables by FK dependencies for PostgreSQL.
+		// Cache table structures and topologically sort tables by FK dependencies for relational SQL drivers.
+		isRelationalSQL := driverName == "postgres" || driverName == "mysql" || driverName == "mariadb" ||
+			driverName == "oracle" || driverName == "mssql" || driverName == "sqlserver" || driverName == "sqlite"
 		tableStructs := make(map[string]*driver.TableStructure, len(tables))
-		if driverName == "postgres" && len(tables) > 1 {
+		if isRelationalSQL && len(tables) > 1 {
 			for _, t := range tables {
 				if st, sErr := drv.GetTableStructure(ctx, database, sch, t.Name); sErr == nil && st != nil {
 					tableStructs[t.Name] = st
@@ -157,7 +162,7 @@ func (s *SchemaService) GetDatabaseDDL(connectionID, database, schema string) (s
 		}
 
 		var ordered []driver.ObjectSummary
-		if driverName == "postgres" {
+		if isRelationalSQL {
 			ordered = append(ordered, extensions...)
 			ordered = append(ordered, sequences...)
 			ordered = append(ordered, tables...)
@@ -207,7 +212,7 @@ ORDER BY t.typname`, escSch)
 			var ddl string
 			if driverName == "postgres" && obj.Type == "extension" {
 				ddl = fmt.Sprintf("CREATE EXTENSION IF NOT EXISTS %s;", quoteIdentifier(driverName, obj.Name))
-			} else if driverName == "postgres" && (obj.Type == "view" || obj.Type == "materialized_view" || obj.Type == "sequence" || obj.Type == "routine" || obj.Type == "trigger") {
+			} else if isRelationalSQL && (obj.Type == "view" || obj.Type == "materialized_view" || obj.Type == "sequence" || obj.Type == "routine" || obj.Type == "trigger") {
 				objDDL, dErr := s.GetObjectDDL(connectionID, database, sch, obj.Type, obj.Name)
 				if dErr == nil {
 					ddl = strings.TrimSpace(objDDL)
@@ -255,6 +260,9 @@ ORDER BY t.typname`, escSch)
 
 	if objectCount == 0 {
 		sb.WriteString("-- No tables or views found.\n")
+	}
+	if driverName == "mysql" || driverName == "mariadb" {
+		sb.WriteString("SET FOREIGN_KEY_CHECKS = 1;\n")
 	}
 
 	return strings.TrimRight(sb.String(), "\n") + "\n", nil

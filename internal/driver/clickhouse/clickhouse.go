@@ -833,6 +833,18 @@ func (c *ClickHouseDriver) ApplyChanges(ctx context.Context, database, schema, t
 	}
 
 	prefix := qualifiedCHName(targetDB, schema, table, c.defaultDB)
+	hasMut := false
+	for _, ch := range changes {
+		if ch.Type == "update" || ch.Type == "delete" {
+			hasMut = true
+			break
+		}
+	}
+	if hasMut {
+		if st, stErr := c.GetTableStructure(ctx, database, schema, table); stErr == nil && st != nil && !st.SupportsMutations {
+			return 0, fmt.Errorf("ClickHouse table %q (engine %s) does not support UPDATE/DELETE mutations", table, st.Engine)
+		}
+	}
 	var totalAffected int64
 
 	// Group consecutive inserts with identical sorted column lists into multi-row INSERTs

@@ -401,6 +401,8 @@ func (q *QdrantDriver) ListObjects(ctx context.Context, database, schema string)
 	const maxConcurrency = 8
 	sem := make(chan struct{}, maxConcurrency)
 	var wg sync.WaitGroup
+	var authErrMu sync.Mutex
+	var authErr error
 
 	for idx, c := range cols {
 		wg.Add(1)
@@ -423,7 +425,7 @@ func (q *QdrantDriver) ListObjects(ctx context.Context, database, schema string)
 			}
 
 			if ctx.Err() == nil {
-				infoBytes, _, infoErr := q.doRequest(ctx, http.MethodGet, "/collections/"+url.PathEscape(collName), nil)
+				infoBytes, status, infoErr := q.doRequest(ctx, http.MethodGet, "/collections/"+url.PathEscape(collName), nil)
 				if infoErr == nil {
 					var info collectionInfoResp
 					if json.Unmarshal(infoBytes, &info) == nil {
@@ -434,6 +436,14 @@ func (q *QdrantDriver) ListObjects(ctx context.Context, database, schema string)
 						}
 						_, comment = parseVectorConfigSummary(info.Result.Config.Params.Vectors, info.Result.Config.Params.SparseVectors)
 					}
+				} else if status == http.StatusUnauthorized || status == http.StatusForbidden {
+					authErrMu.Lock()
+					if authErr == nil {
+						authErr = infoErr
+					}
+					authErrMu.Unlock()
+				} else if status != http.StatusNotFound {
+					comment = "metadata unavailable"
 				}
 			}
 
@@ -447,6 +457,9 @@ func (q *QdrantDriver) ListObjects(ctx context.Context, database, schema string)
 		}(idx, c.Name)
 	}
 	wg.Wait()
+	if authErr != nil {
+		return nil, authErr
+	}
 
 	return objects, nil
 }
@@ -1359,8 +1372,14 @@ func (q *QdrantDriver) setCursor(key string, offset int, cursor any) {
 	}
 	q.cursorMu.Lock()
 	defer q.cursorMu.Unlock()
-	if len(q.cursorCache) > 64 {
-		q.cursorCache = make(map[string]map[int]any)
+	if len(q.cursorCache) >= 64 {
+		// Evict one existing entry rather than wiping the entire cache.
+		for k := range q.cursorCache {
+			if k != key {
+				delete(q.cursorCache, k)
+				break
+			}
+		}
 	}
 	m, ok := q.cursorCache[key]
 	if !ok {
@@ -1884,7 +1903,11 @@ func (q *QdrantDriver) executeSingle(ctx context.Context, req driver.QueryReques
 		}
 
 		// In-memory sort fallback (for unindexed sortCol or id)
+		const maxInMemorySortPoints = 10000
 		fetchLimit := limit + offset + 1
+		if fetchLimit > maxInMemorySortPoints {
+			return nil, fmt.Errorf("in-memory ORDER BY on %q is capped at %d points (requested %d); create a payload index on %q for deep paging", sortCol, maxInMemorySortPoints, fetchLimit, sortCol)
+		}
 		body := map[string]any{
 			"limit":        fetchLimit,
 			"with_payload": withPayload,

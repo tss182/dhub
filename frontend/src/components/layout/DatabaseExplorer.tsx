@@ -2379,7 +2379,14 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
     } else if (conn.driver === 'qdrant') {
       sql = `DELETE /collections/${encodeURIComponent(obj.name)}`;
     } else if (conn.driver === 'elasticsearch') {
-      sql = `DELETE /${encodeURIComponent(obj.name)}`;
+      const esComment = (obj.comment || '').toLowerCase();
+      if (esComment.includes('data_stream') || esComment.includes('data stream')) {
+        sql = `DELETE /_data_stream/${encodeURIComponent(obj.name)}`;
+      } else if (obj.type === 'view' || esComment.includes('alias')) {
+        sql = `DELETE /*/_alias/${encodeURIComponent(obj.name)}`;
+      } else {
+        sql = `DELETE /${encodeURIComponent(obj.name)}`;
+      }
     } else if (conn.driver === 'mysql' || conn.driver === 'mariadb' || conn.driver === 'clickhouse') {
       sql = `DROP ${keyword} ${qMy(obj.name)};`;
     } else if (conn.driver === 'mssql') {
@@ -3027,6 +3034,8 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
         });
         return;
       }
+    } else if (conn.driver === 'oracle') {
+      sql = schema ? `DROP TRIGGER "${schema}"."${triggerName}";` : `DROP TRIGGER "${triggerName}";`;
     } else {
       sql = `DROP TRIGGER IF EXISTS "${triggerName}";`;
     }
@@ -4897,7 +4906,7 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                                           >
                                             <RefreshCw className="h-2.5 w-2.5" />
                                           </button>
-                                          {c.driver === 'qdrant' && (
+                                          {c.driver === 'qdrant' && !c.isReadOnly && (
                                             <button
                                               type="button"
                                               onClick={(e) => {

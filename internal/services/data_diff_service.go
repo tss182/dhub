@@ -77,11 +77,14 @@ func buildRowKey(rowMap map[string]any, keyCols []string) string {
 	return strings.Join(parts, "|")
 }
 
-func normalizeCellForCompare(v any) string {
+func normalizeCellForCompare(v any, treatEmptyAsNull bool) string {
 	if v == nil {
 		return "<nil>"
 	}
 	if s, ok := v.(string); ok {
+		if treatEmptyAsNull && s == "" {
+			return "<nil>"
+		}
 		t := strings.TrimSpace(s)
 		if (strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}")) ||
 			(strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]")) {
@@ -253,7 +256,8 @@ func (s *SchemaService) CompareTableData(req DataDiffRequest) (*DataDiffResult, 
 
 	// Determine common columns (for Qdrant / Elasticsearch / MongoDB schemaless collections/indices, include union of source & target fields)
 	isSchemalessDst := strings.EqualFold(dstDriverType, "qdrant") || strings.EqualFold(dstDriverType, "elasticsearch") || strings.EqualFold(dstDriverType, "es") || strings.EqualFold(dstDriverType, "mongodb") || strings.EqualFold(dstDriverType, "mongo")
-	isCaseSensitive := isSchemalessDst || strings.EqualFold(dstDriverType, "postgres")
+	isCaseSensitive := isSchemalessDst || strings.EqualFold(dstDriverType, "postgres") || strings.EqualFold(dstDriverType, "oracle")
+	treatEmptyAsNull := strings.EqualFold(srcDriverType, "oracle") || strings.EqualFold(dstDriverType, "oracle")
 	normColKey := func(c string) string {
 		if isCaseSensitive {
 			return c
@@ -367,7 +371,7 @@ func (s *SchemaService) CompareTableData(req DataDiffRequest) (*DataDiffResult, 
 			if hasSrcCol {
 				sVal = sRow[sc]
 			}
-			if normalizeCellForCompare(sVal) != normalizeCellForCompare(dRow[dc]) {
+			if normalizeCellForCompare(sVal, treatEmptyAsNull) != normalizeCellForCompare(dRow[dc], treatEmptyAsNull) {
 				diffFields = append(diffFields, dc)
 				// Avoid sending vector.<name>: nil when target has a named vector absent from source
 				if isSchemalessDst && !hasSrcCol && (dc == "vector" || strings.HasPrefix(dc, "vector.")) {
