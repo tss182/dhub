@@ -2,12 +2,15 @@ package redis
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dhub/internal/driver"
@@ -15,9 +18,11 @@ import (
 )
 
 type RedisDriver struct {
+	mu       sync.Mutex
 	client   *redis.Client
 	opts     *redis.Options
 	readOnly bool
+	clients  map[int]*redis.Client
 }
 
 func NewRedisDriver(opts *redis.Options) (*RedisDriver, error) {
@@ -25,12 +30,40 @@ func NewRedisDriver(opts *redis.Options) (*RedisDriver, error) {
 }
 
 func NewRedisDriverWithOptions(opts *redis.Options, readOnly bool) (*RedisDriver, error) {
-	client := redis.NewClient(opts)
+	var cp redis.Options
+	if opts != nil {
+		cp = *opts
+	}
+	client := redis.NewClient(&cp)
 	return &RedisDriver{
 		client:   client,
-		opts:     opts,
+		opts:     &cp,
 		readOnly: readOnly,
+		clients:  map[int]*redis.Client{cp.DB: client},
 	}, nil
+}
+
+// clientForDB returns a dedicated *redis.Client for the given logical database
+// index, avoiding manual SELECT calls on shared pooled connections.
+// When dbNum == 0, go-redis does not emit SELECT 0, keeping Cluster/ACL/cloud
+// proxies working.
+func (r *RedisDriver) clientForDB(dbNum int) *redis.Client {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.clients == nil {
+		r.clients = make(map[int]*redis.Client)
+	}
+	if c, ok := r.clients[dbNum]; ok && c != nil {
+		return c
+	}
+	var cp redis.Options
+	if r.opts != nil {
+		cp = *r.opts
+	}
+	cp.DB = dbNum
+	c := redis.NewClient(&cp)
+	r.clients[dbNum] = c
+	return c
 }
 
 func (r *RedisDriver) Ping(ctx context.Context) error {
@@ -38,10 +71,24 @@ func (r *RedisDriver) Ping(ctx context.Context) error {
 }
 
 func (r *RedisDriver) Close() error {
-	if r.client != nil {
-		return r.client.Close()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var firstErr error
+	seen := make(map[*redis.Client]bool)
+	for _, c := range r.clients {
+		if c != nil && !seen[c] {
+			seen[c] = true
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	return nil
+	if r.client != nil && !seen[r.client] {
+		if err := r.client.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // ParseDB helper to extract database index (e.g. "db0", "3", "main" -> int)
@@ -97,12 +144,7 @@ func (r *RedisDriver) ListSchemas(ctx context.Context, database string) ([]strin
 
 func (r *RedisDriver) ListObjects(ctx context.Context, database, schema string) ([]driver.ObjectSummary, error) {
 	dbNum := ParseDB(database)
-	conn := r.client.Conn()
-	defer conn.Close()
-
-	if err := conn.Select(ctx, dbNum).Err(); err != nil {
-		return nil, err
-	}
+	conn := r.clientForDB(dbNum)
 
 	var keys []string
 	var cursor uint64
@@ -133,7 +175,7 @@ func (r *RedisDriver) ListObjects(ctx context.Context, database, schema string) 
 	ttlCmds := make(map[string]*redis.DurationCmd, len(keys))
 	for _, k := range keys {
 		typeCmds[k] = pipe.Type(ctx, k)
-		ttlCmds[k] = pipe.TTL(ctx, k)
+		ttlCmds[k] = pipe.PTTL(ctx, k)
 	}
 	_, _ = pipe.Exec(ctx)
 
@@ -152,7 +194,7 @@ func (r *RedisDriver) ListObjects(ctx context.Context, database, schema string) 
 			} else if dur == -2 {
 				comment = "expired"
 			} else {
-				comment = fmt.Sprintf("ttl: %v", dur.Round(time.Second))
+				comment = fmt.Sprintf("ttl: %s", formatRedisTTL(dur))
 			}
 		}
 
@@ -173,12 +215,7 @@ func (r *RedisDriver) ListObjects(ctx context.Context, database, schema string) 
 
 func (r *RedisDriver) GetTableStructure(ctx context.Context, database, schema, table string) (*driver.TableStructure, error) {
 	dbNum := ParseDB(database)
-	conn := r.client.Conn()
-	defer conn.Close()
-
-	if err := conn.Select(ctx, dbNum).Err(); err != nil {
-		return nil, err
-	}
+	conn := r.clientForDB(dbNum)
 
 	cleanTable := extractKeyName(table)
 	if cleanTable == "keys" || cleanTable == "*" {
@@ -282,15 +319,29 @@ func extractKeyName(raw string) string {
 	return raw
 }
 
+func isBlockingConsoleCommand(cmd string) bool {
+	switch cmd {
+	case "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "MONITOR", "SYNC", "PSYNC":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStatefulRedisCommand(cmd string) bool {
+	switch cmd {
+	case "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+		"SELECT", "AUTH", "HELLO", "CLIENT", "RESET", "READONLY", "READWRITE":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*driver.QueryResult, error) {
 	start := time.Now()
 	dbNum := ParseDB(req.Database)
-	conn := r.client.Conn()
-	defer conn.Close()
-
-	if err := conn.Select(ctx, dbNum).Err(); err != nil {
-		return nil, fmt.Errorf("failed to select redis db %d: %w", dbNum, err)
-	}
+	conn := r.clientForDB(dbNum)
 
 	rawSQL := strings.TrimSpace(req.SQL)
 	if rawSQL == "" {
@@ -363,20 +414,64 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		}, nil
 	}
 
+	var execDo func(context.Context, ...any) *redis.Cmd
+	execDo = conn.Do
+
+	type parsedLine struct {
+		raw  string
+		args []any
+	}
+	hasStateful := false
+	parsed := make([]parsedLine, 0, len(lines))
+	for _, line := range lines {
+		args := ParseRedisCommandArgs(line)
+		if len(args) == 0 {
+			continue
+		}
+		cmdName := strings.ToUpper(fmt.Sprint(args[0]))
+		if isBlockingConsoleCommand(cmdName) {
+			return nil, fmt.Errorf("command %s is not supported in Query Console (use the Pub/Sub or streaming panel instead)", cmdName)
+		}
+		if isStatefulRedisCommand(cmdName) {
+			hasStateful = true
+		}
+		parsed = append(parsed, parsedLine{raw: line, args: args})
+	}
+	if len(parsed) == 0 {
+		return &driver.QueryResult{
+			ExecutionID: req.ExecutionID,
+			Columns:     []driver.ColumnMeta{},
+			Rows:        [][]any{},
+			ElapsedMs:   0,
+		}, nil
+	}
+
+	if hasStateful {
+		// EphemeralConn discards the underlying socket on Close instead of
+		// returning it to the pool, preventing MULTI/SELECT/AUTH state leaks.
+		eConn := conn.EphemeralConn()
+		defer eConn.Close()
+		execDo = eConn.Do
+	}
+
 	var allResults []driver.StatementResult
 	var lastCols []driver.ColumnMeta
 	var lastRows [][]any
 	var lastAffected int64
 	var lastErr string
+	inMulti := false
 
-	for _, line := range lines {
+	for _, pl := range parsed {
+		line := pl.raw
+		args := pl.args
+
 		cmdStart := time.Now()
-		args := ParseRedisCommandArgs(line)
-		if len(args) == 0 {
-			continue
-		}
-
 		cmdName := strings.ToUpper(fmt.Sprint(args[0]))
+		if cmdName == "MULTI" {
+			inMulti = true
+		} else if cmdName == "EXEC" || cmdName == "DISCARD" || cmdName == "RESET" {
+			inMulti = false
+		}
 		if cmdName == "FT.SEARCH" {
 			strArgs := make([]string, len(args))
 			for i, a := range args {
@@ -385,7 +480,7 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 			args = encodeVectorParamsIfPresent(strArgs)
 		}
 
-		res, err := conn.Do(ctx, args...).Result()
+		res, err := execDo(ctx, args...).Result()
 		var cols []driver.ColumnMeta
 		var rows [][]any
 		var affected int64
@@ -419,6 +514,14 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		lastErr = errMsg
 	}
 
+	if inMulti {
+		warnMsg := "MULTI transaction was not committed (missing EXEC/DISCARD); ephemeral connection closed and queued commands were discarded"
+		allResults = append(allResults, driver.StatementResult{
+			SQL:   "-- transaction cleanup",
+			Error: warnMsg,
+		})
+	}
+
 	return &driver.QueryResult{
 		ExecutionID:  req.ExecutionID,
 		Columns:      lastCols,
@@ -430,7 +533,7 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 	}, nil
 }
 
-func (r *RedisDriver) executeTableQuery(ctx context.Context, conn *redis.Conn, req driver.QueryRequest, key string, start time.Time) (*driver.QueryResult, error) {
+func (r *RedisDriver) executeTableQuery(ctx context.Context, conn *redis.Client, req driver.QueryRequest, key string, start time.Time) (*driver.QueryResult, error) {
 	if key == "keys" || key == "*" {
 		return r.executeKeysListQuery(ctx, conn, req, start)
 	}
@@ -623,10 +726,10 @@ func (r *RedisDriver) executeTableQuery(ctx context.Context, conn *redis.Conn, r
 		}
 		pks = []string{"key"}
 		val, _ := conn.Get(ctx, key).Result()
-		ttl, _ := conn.TTL(ctx, key).Result()
+		ttl, _ := conn.PTTL(ctx, key).Result()
 		ttlStr := "no ttl"
 		if ttl > 0 {
-			ttlStr = ttl.String()
+			ttlStr = formatRedisTTL(ttl)
 		}
 		if val != "" || kType != "none" {
 			rows = append(rows, []any{key, val, kType, ttlStr})
@@ -667,7 +770,7 @@ func extractScanPattern(rawSQL string) string {
 	return "*"
 }
 
-func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Conn, req driver.QueryRequest, start time.Time) (*driver.QueryResult, error) {
+func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Client, req driver.QueryRequest, start time.Time) (*driver.QueryResult, error) {
 	cols := []driver.ColumnMeta{
 		{Name: "key", DataType: "string", RawType: "string", IsPrimaryKey: true},
 		{Name: "type", DataType: "string", RawType: "string"},
@@ -756,7 +859,7 @@ func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Conn
 	ttlCmds := make(map[string]*redis.DurationCmd, len(pageKeys))
 	for _, k := range pageKeys {
 		typeCmds[k] = pipe.Type(ctx, k)
-		ttlCmds[k] = pipe.TTL(ctx, k)
+		ttlCmds[k] = pipe.PTTL(ctx, k)
 	}
 	_, _ = pipe.Exec(ctx)
 
@@ -796,14 +899,7 @@ func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Conn
 
 		ttlStr := "no ttl"
 		if cmd, ok := ttlCmds[k]; ok && cmd.Err() == nil {
-			dur := cmd.Val()
-			if dur == -1 {
-				ttlStr = "no ttl"
-			} else if dur == -2 {
-				ttlStr = "expired"
-			} else {
-				ttlStr = fmt.Sprintf("%v", dur.Round(time.Second))
-			}
+			ttlStr = formatRedisTTL(cmd.Val())
 		}
 
 		size := int64(0)
@@ -1012,29 +1108,63 @@ func (r *RedisDriver) GenerateDMLPreview(database, schema, table string, changes
 				continue
 			}
 			if val, ok := c.Changes["value"]; ok {
-				statements = append(statements, fmt.Sprintf("SET %s %q", qKey, fmt.Sprintf("%v", val)))
+				if c.Type == "update" {
+					if _, hasTTL := c.Changes["ttl"]; !hasTTL {
+						statements = append(statements, fmt.Sprintf("SET %s %q KEEPTTL", qKey, fmt.Sprintf("%v", val)))
+					} else {
+						statements = append(statements, fmt.Sprintf("SET %s %q", qKey, fmt.Sprintf("%v", val)))
+					}
+				} else {
+					statements = append(statements, fmt.Sprintf("SET %s %q", qKey, fmt.Sprintf("%v", val)))
+				}
 			}
 			if ttlVal, ok := c.Changes["ttl"]; ok {
 				dur, isPersist, err := parseRedisTTL(ttlVal)
 				if isPersist {
 					statements = append(statements, fmt.Sprintf("PERSIST %s", qKey))
 				} else if err == nil {
-					statements = append(statements, fmt.Sprintf("EXPIRE %s %d", qKey, int64(dur.Seconds())))
+					if dur < time.Second || dur%time.Second != 0 {
+						statements = append(statements, fmt.Sprintf("PEXPIRE %s %d", qKey, dur.Milliseconds()))
+					} else {
+						statements = append(statements, fmt.Sprintf("EXPIRE %s %d", qKey, int64(dur.Seconds())))
+					}
 				}
 			}
 		case "delete":
 			if field, okField := c.PrimaryKey["field"]; okField && cleanTable != "keys" && cleanTable != "*" {
 				statements = append(statements, fmt.Sprintf("HDEL %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", field))))
 			} else if idxVal, okIdx := c.PrimaryKey["index"]; okIdx && cleanTable != "keys" && cleanTable != "*" {
-				statements = append(statements, fmt.Sprintf("-- remove list item at index %v from %s (LSET + LREM)", idxVal, qKey))
+				statements = append(statements, fmt.Sprintf("-- remove list item at index %v from %s (atomic Lua LSET + LREM)", idxVal, qKey))
 			} else if member, okMember := c.PrimaryKey["member"]; okMember && cleanTable != "keys" && cleanTable != "*" {
 				statements = append(statements, fmt.Sprintf("SREM/ZREM %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", member))))
+			} else if idVal, okID := c.PrimaryKey["id"]; okID && cleanTable != "keys" && cleanTable != "*" {
+				statements = append(statements, fmt.Sprintf("XDEL %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", idVal))))
+			} else if pathVal, okPath := c.PrimaryKey["path"]; okPath && cleanTable != "keys" && cleanTable != "*" {
+				pathStr := fmt.Sprintf("%v", pathVal)
+				if pathStr == "$" || pathStr == "" {
+					statements = append(statements, fmt.Sprintf("-- cannot delete root JSON path '$' on %s (use Delete Key instead)", qKey))
+				} else {
+					statements = append(statements, fmt.Sprintf("JSON.DEL %s %s", qKey, formatRedisPreviewArg(pathStr)))
+				}
 			} else {
 				statements = append(statements, fmt.Sprintf("DEL %s", qKey))
 			}
 		}
 	}
 	return statements, nil
+}
+
+func formatRedisTTL(dur time.Duration) string {
+	if dur == -1 {
+		return "no ttl"
+	}
+	if dur == -2 {
+		return "expired"
+	}
+	if dur <= 0 {
+		return "0ms"
+	}
+	return dur.Round(time.Millisecond).String()
 }
 
 func parseRedisTTL(v any) (time.Duration, bool, error) {
@@ -1046,8 +1176,11 @@ func parseRedisTTL(v any) (time.Duration, bool, error) {
 	s = strings.TrimPrefix(s, "ttl")
 	s = strings.TrimSpace(s)
 
-	if s == "" || s == "no ttl" || s == "none" || s == "persist" || s == "-1" || s == "0" || s == "expired" || s == "-2" {
+	if s == "" || s == "no ttl" || s == "none" || s == "persist" || s == "-1" {
 		return 0, true, nil
+	}
+	if s == "0" || s == "expired" || s == "-2" {
+		return 0, false, fmt.Errorf("invalid ttl %q: must be > 0 or 'no ttl'/'persist'", v)
 	}
 
 	// Normalizations
@@ -1067,14 +1200,14 @@ func parseRedisTTL(v any) (time.Duration, bool, error) {
 	// Check if pure integer (seconds)
 	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
 		if secs <= 0 {
-			return 0, true, nil
+			return 0, false, fmt.Errorf("invalid ttl %q: must be > 0", v)
 		}
 		return time.Duration(secs) * time.Second, false, nil
 	}
 	// Check if float (seconds)
 	if f, err := strconv.ParseFloat(s, 64); err == nil {
 		if f <= 0 {
-			return 0, true, nil
+			return 0, false, fmt.Errorf("invalid ttl %q: must be > 0", v)
 		}
 		return time.Duration(f * float64(time.Second)), false, nil
 	}
@@ -1084,17 +1217,17 @@ func parseRedisTTL(v any) (time.Duration, bool, error) {
 		dStr := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, "days"), "day"), "d")
 		if days, err := strconv.ParseFloat(dStr, 64); err == nil {
 			if days <= 0 {
-				return 0, true, nil
+				return 0, false, fmt.Errorf("invalid ttl %q: must be > 0", v)
 			}
 			return time.Duration(days * 24 * float64(time.Hour)), false, nil
 		}
 	}
 
-	// Try time.ParseDuration (supports 10s, 5m, 1h30m, 31h23m32s, etc.)
+	// Try time.ParseDuration (supports 10s, 5m, 1h30m, 500ms, etc.)
 	dur, err := time.ParseDuration(s)
 	if err == nil {
 		if dur <= 0 {
-			return 0, true, nil
+			return 0, false, fmt.Errorf("invalid ttl %q: must be > 0", v)
 		}
 		return dur, false, nil
 	}
@@ -1102,17 +1235,47 @@ func parseRedisTTL(v any) (time.Duration, bool, error) {
 	return 0, false, fmt.Errorf("invalid ttl format: %q", v)
 }
 
+var listDeleteScript = redis.NewScript(`
+redis.call('LSET', KEYS[1], tonumber(ARGV[1]), ARGV[2])
+return redis.call('LREM', KEYS[1], 1, ARGV[2])
+`)
+
+func newDeleteSentinel() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "__dhub_del_" + hex.EncodeToString(b[:]) + "__"
+	}
+	return fmt.Sprintf("__dhub_del_%d__", time.Now().UnixNano())
+}
+
+func deleteListIndexAtomic(ctx context.Context, conn *redis.Client, key string, idx int64) (int64, error) {
+	sentinel := newDeleteSentinel()
+	res, err := listDeleteScript.Run(ctx, conn, []string{key}, idx, sentinel).Int64()
+	if err == nil {
+		return res, nil
+	}
+	errLower := strings.ToLower(err.Error())
+	if strings.Contains(errLower, "unknown command") || strings.Contains(errLower, "eval") || strings.Contains(errLower, "noperm") || strings.Contains(errLower, "disabled") {
+		var lremCmd *redis.IntCmd
+		_, txErr := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.LSet(ctx, key, idx, sentinel)
+			lremCmd = pipe.LRem(ctx, key, 1, sentinel)
+			return nil
+		})
+		if txErr != nil {
+			return 0, fmt.Errorf("list delete failed on %q[%d]: %w", key, idx, txErr)
+		}
+		return lremCmd.Val(), nil
+	}
+	return 0, fmt.Errorf("list delete failed on %q[%d]: %w", key, idx, err)
+}
+
 func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
 	if r.readOnly {
 		return 0, fmt.Errorf("connection is in read-only mode")
 	}
 	dbNum := ParseDB(database)
-	conn := r.client.Conn()
-	defer conn.Close()
-
-	if err := conn.Select(ctx, dbNum).Err(); err != nil {
-		return 0, err
-	}
+	conn := r.clientForDB(dbNum)
 
 	if isRediSearchChanges(changes) {
 		return applyRediSearchChanges(ctx, conn, changes)
@@ -1120,6 +1283,8 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 
 	cleanTable := extractKeyName(table)
 	var affected int64
+	listDeletes := make(map[string][]int64)
+	var listDeleteKeys []string
 	for _, c := range changes {
 		targetKey := table
 		if cleanTable == "keys" || cleanTable == "*" {
@@ -1133,6 +1298,7 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 		switch c.Type {
 		case "insert", "update":
 			var rowUpdated bool
+			var ttlApplied bool
 			isSingleKeyView := cleanTable != "keys" && cleanTable != "*"
 			kType := ""
 			if isSingleKeyView {
@@ -1205,21 +1371,28 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 						newMember = fmt.Sprintf("%v", mVal)
 					}
 					if newMember != oldMember {
-						if err := conn.ZRem(ctx, targetKey, oldMember).Err(); err != nil {
-							return affected, fmt.Errorf("ZREM failed on %q: %w", targetKey, err)
+						if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+							pipe.ZRem(ctx, targetKey, oldMember)
+							pipe.ZAdd(ctx, targetKey, redis.Z{Score: score, Member: newMember})
+							return nil
+						}); err != nil {
+							return affected, fmt.Errorf("ZREM/ZADD failed on %q: %w", targetKey, err)
 						}
-					}
-					if err := conn.ZAdd(ctx, targetKey, redis.Z{Score: score, Member: newMember}).Err(); err != nil {
-						return affected, fmt.Errorf("ZADD failed on %q: %w", targetKey, err)
+					} else {
+						if err := conn.ZAdd(ctx, targetKey, redis.Z{Score: score, Member: newMember}).Err(); err != nil {
+							return affected, fmt.Errorf("ZADD failed on %q: %w", targetKey, err)
+						}
 					}
 					rowUpdated = true
 				} else if kType == "set" {
 					if mVal, okNew := c.Changes["member"]; okNew && fmt.Sprintf("%v", mVal) != "" && fmt.Sprintf("%v", mVal) != oldMember {
-						if err := conn.SRem(ctx, targetKey, oldMember).Err(); err != nil {
-							return affected, fmt.Errorf("SREM failed on %q: %w", targetKey, err)
-						}
-						if err := conn.SAdd(ctx, targetKey, fmt.Sprintf("%v", mVal)).Err(); err != nil {
-							return affected, fmt.Errorf("SADD failed on %q: %w", targetKey, err)
+						newMember := fmt.Sprintf("%v", mVal)
+						if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+							pipe.SRem(ctx, targetKey, oldMember)
+							pipe.SAdd(ctx, targetKey, newMember)
+							return nil
+						}); err != nil {
+							return affected, fmt.Errorf("SREM/SADD failed on %q: %w", targetKey, err)
 						}
 						rowUpdated = true
 					}
@@ -1263,13 +1436,15 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 					}
 					if ttlVal, okTTL := c.Changes["ttl"]; okTTL {
 						dur, isPersist, err := parseRedisTTL(ttlVal)
-						if err == nil {
-							if isPersist {
-								exp = 0
-							} else {
-								exp = dur
-							}
+						if err != nil {
+							return affected, err
 						}
+						if isPersist {
+							exp = 0
+						} else {
+							exp = dur
+						}
+						ttlApplied = true
 					}
 					if err := conn.Set(ctx, targetKey, fmt.Sprintf("%v", val), exp).Err(); err != nil {
 						return affected, fmt.Errorf("SET failed on %q: %w", targetKey, err)
@@ -1278,7 +1453,7 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 				}
 			}
 
-			if ttlVal, ok := c.Changes["ttl"]; ok {
+			if ttlVal, ok := c.Changes["ttl"]; ok && !ttlApplied {
 				dur, isPersist, err := parseRedisTTL(ttlVal)
 				if err != nil {
 					return affected, err
@@ -1289,8 +1464,8 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 					}
 					rowUpdated = true
 				} else {
-					if err := conn.Expire(ctx, targetKey, dur).Err(); err != nil {
-						return affected, fmt.Errorf("EXPIRE failed on %q: %w", targetKey, err)
+					if err := conn.PExpire(ctx, targetKey, dur).Err(); err != nil {
+						return affected, fmt.Errorf("PEXPIRE failed on %q: %w", targetKey, err)
 					}
 					rowUpdated = true
 				}
@@ -1312,15 +1487,10 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 				if convErr != nil {
 					return affected, fmt.Errorf("invalid list index %v: %w", idxVal, convErr)
 				}
-				sentinel := fmt.Sprintf("__dhub_del_%d__", time.Now().UnixNano())
-				if err := conn.LSet(ctx, targetKey, idx, sentinel).Err(); err != nil {
-					return affected, fmt.Errorf("LSET failed during delete on %q[%d]: %w", targetKey, idx, err)
+				if _, exists := listDeletes[targetKey]; !exists {
+					listDeleteKeys = append(listDeleteKeys, targetKey)
 				}
-				n, err := conn.LRem(ctx, targetKey, 1, sentinel).Result()
-				if err != nil {
-					return affected, fmt.Errorf("LREM failed on %q: %w", targetKey, err)
-				}
-				affected += n
+				listDeletes[targetKey] = append(listDeletes[targetKey], idx)
 			} else if member, okMember := c.PrimaryKey["member"]; okMember && isSingleKeyView {
 				kType, _ := conn.Type(ctx, targetKey).Result()
 				memberStr := fmt.Sprintf("%v", member)
@@ -1337,13 +1507,51 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 					}
 					affected += n
 				}
+			} else if idVal, okID := c.PrimaryKey["id"]; okID && isSingleKeyView {
+				n, err := conn.XDel(ctx, targetKey, fmt.Sprintf("%v", idVal)).Result()
+				if err != nil {
+					return affected, fmt.Errorf("XDEL failed on %q: %w", targetKey, err)
+				}
+				affected += n
+			} else if pathVal, okPath := c.PrimaryKey["path"]; okPath && isSingleKeyView {
+				pathStr := fmt.Sprintf("%v", pathVal)
+				if pathStr == "$" || pathStr == "" {
+					return affected, fmt.Errorf("cannot delete root JSON path '$' on %q via row delete; delete the key instead", targetKey)
+				}
+				n, err := conn.Do(ctx, "JSON.DEL", targetKey, pathStr).Int64()
+				if err != nil && err != redis.Nil {
+					return affected, fmt.Errorf("JSON.DEL failed on %q (%s): %w", targetKey, pathStr, err)
+				}
+				affected += n
 			} else {
+				if isSingleKeyView {
+					if _, hasKeyPK := c.PrimaryKey["key"]; !hasKeyPK {
+						kType, _ := conn.Type(ctx, targetKey).Result()
+						if kType != "" && kType != "none" && kType != "string" {
+							return affected, fmt.Errorf("cannot delete entire %s key %q via row delete without explicit key primary key", kType, targetKey)
+						}
+					}
+				}
 				n, err := conn.Del(ctx, targetKey).Result()
 				if err != nil {
 					return affected, fmt.Errorf("DEL failed on %q: %w", targetKey, err)
 				}
 				affected += n
 			}
+		}
+	}
+
+	// Execute list deletions sorted by descending index so earlier removals
+	// never shift subsequent indices, using an atomic Lua script.
+	for _, key := range listDeleteKeys {
+		indices := listDeletes[key]
+		sort.Slice(indices, func(i, j int) bool { return indices[i] > indices[j] })
+		for _, idx := range indices {
+			n, err := deleteListIndexAtomic(ctx, conn, key, idx)
+			if err != nil {
+				return affected, err
+			}
+			affected += n
 		}
 	}
 	return affected, nil

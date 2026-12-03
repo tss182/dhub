@@ -277,7 +277,7 @@ export const ConsoleList: React.FC<ConsoleListProps> = ({ onRename, hideHeader =
     } else if (caps.category === 'vector') {
       starter = `-- Qdrant Query Console\n-- Run pseudo-SQL (SELECT * FROM collection LIMIT 50, SHOW COLLECTIONS) or REST API commands\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nSHOW COLLECTIONS;\n`;
     } else if (caps.category === 'keyvalue') {
-      starter = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. GET key, SET key val, KEYS *)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nKEYS *\n`;
+      starter = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. SCAN 0 MATCH user:* COUNT 100, GET key, HGETALL key)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nSCAN 0 MATCH * COUNT 100\n`;
     } else if (caps.category === 'document') {
       starter = `-- MongoDB Query Console for ${targetDb}\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nshow collections;\n`;
     }

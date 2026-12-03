@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%" fill="none">
   <defs>
     <linearGradient id="dhub-badge-bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2268c5" />
-      <stop offset="100%" stop-color="#1e5db3" />
+      <stop offset="0%" stop-color="#16a34a" />
+      <stop offset="100%" stop-color="#15803d" />
     </linearGradient>
     <linearGradient id="dhub-badge-border" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.18" />
@@ -16,7 +16,7 @@
     </linearGradient>
   </defs>
 
-  <!-- Dimensional Squircle Base Frame (Blue) -->
+  <!-- Dimensional Squircle Base Frame (Green) -->
   <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#dhub-badge-bg)" />
   <rect x="38" y="38" width="948" height="948" rx="222" stroke="url(#dhub-badge-border)" stroke-width="10" fill="none" />
 

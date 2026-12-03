@@ -1,6 +1,9 @@
 package postgres
 
 import (
+	"context"
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -229,6 +232,94 @@ func TestBuildSearchPathSQL(t *testing.T) {
 				t.Errorf("buildSearchPathSQL(%q, %q) = %q, want %q", tc.curPath, tc.schema, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFormatSQLVal_BackslashAndNaN(t *testing.T) {
+	if got := formatSQLVal(`a\b'c`); got != `E'a\\b''c'` {
+		t.Errorf("backslash string = %q, want %q", got, `E'a\\b''c'`)
+	}
+	if got := formatSQLVal("plain'text"); got != "'plain''text'" {
+		t.Errorf("plain string = %q, want %q", got, "'plain''text'")
+	}
+	if got := formatSQLVal(math.NaN()); got != "'NaN'" {
+		t.Errorf("NaN = %q, want 'NaN'", got)
+	}
+	if got := formatSQLVal(math.Inf(1)); got != "'Infinity'" {
+		t.Errorf("+Inf = %q, want 'Infinity'", got)
+	}
+	if got := formatSQLVal(math.Inf(-1)); got != "'-Infinity'" {
+		t.Errorf("-Inf = %q, want '-Infinity'", got)
+	}
+	if got := formatSQLVal(float32(math.NaN())); got != "'NaN'" {
+		t.Errorf("float32 NaN = %q, want 'NaN'", got)
+	}
+	if got := formatSQLVal(float32(math.Inf(1))); got != "'Infinity'" {
+		t.Errorf("float32 +Inf = %q, want 'Infinity'", got)
+	}
+	if got := formatSQLVal(float32(math.Inf(-1))); got != "'-Infinity'" {
+		t.Errorf("float32 -Inf = %q, want '-Infinity'", got)
+	}
+}
+
+func TestBuildInsertBatchStmt(t *testing.T) {
+	changes := []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"id": 1, "v": `a\b'; DROP TABLE x; --`}},
+		{Type: "insert", Changes: map[string]any{"id": 2, "v": "ok"}},
+		{Type: "insert", Changes: map[string]any{"id": 3, "other": "diff"}},
+	}
+
+	stmt, vals, nextIdx := buildInsertBatchStmt(`"public"."items"`, changes, 0, insertBatchSize, InsertOptions{
+		OverridingSystemValue: true,
+		OnConflictDoNothing:   true,
+	})
+	wantStmt := `INSERT INTO "public"."items" ("id", "v") OVERRIDING SYSTEM VALUE VALUES ($1, $2), ($3, $4) ON CONFLICT DO NOTHING`
+	if stmt != wantStmt {
+		t.Errorf("stmt = %q, want %q", stmt, wantStmt)
+	}
+	wantVals := []any{1, `a\b'; DROP TABLE x; --`, 2, "ok"}
+	if !reflect.DeepEqual(vals, wantVals) {
+		t.Errorf("vals = %#v, want %#v", vals, wantVals)
+	}
+	if nextIdx != 2 {
+		t.Errorf("nextIdx = %d, want 2", nextIdx)
+	}
+
+	// Default values with ON CONFLICT DO NOTHING
+	emptyStmt, emptyVals, emptyNext := buildInsertBatchStmt(`"public"."items"`, []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{}},
+	}, 0, insertBatchSize, InsertOptions{
+		OverridingSystemValue: true,
+		OnConflictDoNothing:   true,
+	})
+	if emptyStmt != `INSERT INTO "public"."items" DEFAULT VALUES ON CONFLICT DO NOTHING` {
+		t.Errorf("emptyStmt = %q", emptyStmt)
+	}
+	if len(emptyVals) != 0 || emptyNext != 1 {
+		t.Errorf("emptyVals=%v emptyNext=%d", emptyVals, emptyNext)
+	}
+}
+
+func TestInsertRows_Validation(t *testing.T) {
+	drv := &PostgresDriver{}
+	n, err := drv.InsertRows(context.Background(), "", "public", "items", nil, InsertOptions{})
+	if err != nil || n != 0 {
+		t.Fatalf("empty InsertRows = (%d, %v), want (0, nil)", n, err)
+	}
+	_, err = drv.InsertRows(context.Background(), "", "public", "items", []driver.RowChange{
+		{Type: "update", Changes: map[string]any{"v": "x"}},
+	}, InsertOptions{})
+	if err == nil {
+		t.Fatal("expected error for non-insert RowChange in InsertRows")
+	}
+}
+
+func TestFormatSQLVal_Float32(t *testing.T) {
+	if got := formatSQLVal(float32(0.1)); got != "0.1" {
+		t.Errorf("formatSQLVal(float32(0.1)) = %q, want %q", got, "0.1")
+	}
+	if got := formatSQLVal(float32(3.14)); got != "3.14" {
+		t.Errorf("formatSQLVal(float32(3.14)) = %q, want %q", got, "3.14")
 	}
 }
 

@@ -514,6 +514,22 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 				filePath += ".archive"
 			}
 		}
+	} else if strings.EqualFold(conn.Driver, "redis") {
+		if strings.HasSuffix(lowerPath, ".sql") && opts.Format != "rdb" {
+			filePath = filePath[:len(filePath)-4] + ".rdump"
+			lowerPath = strings.ToLower(filePath)
+		}
+		if !strings.HasSuffix(lowerPath, ".rdump") && !strings.HasSuffix(lowerPath, ".rdump.gz") &&
+			!strings.HasSuffix(lowerPath, ".rdb") && !strings.HasSuffix(lowerPath, ".redis") &&
+			!strings.HasSuffix(lowerPath, ".txt") && !strings.HasSuffix(lowerPath, ".gz") {
+			if opts.Format == "rdb" {
+				filePath += ".rdb"
+			} else if opts.Format == "gzip" {
+				filePath += ".rdump.gz"
+			} else {
+				filePath += ".rdump"
+			}
+		}
 	} else if !strings.HasSuffix(lowerPath, ".sql") && !strings.HasSuffix(lowerPath, ".sql.gz") && !strings.HasSuffix(lowerPath, ".gz") && !strings.HasSuffix(lowerPath, ".dump") && !strings.HasSuffix(lowerPath, ".backup") && !strings.HasSuffix(lowerPath, ".tar") {
 		if opts.Format == "custom" {
 			filePath += ".dump"
@@ -868,7 +884,14 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 		}
 
 	case "sqlite":
-		if binPath, _, err := resolveBackupToolPathWithDriver("sqlite", opts.ToolPath, "", "sqlite3"); err == nil && conn.FilePath != "" {
+		sqlitePath := strings.TrimSpace(conn.FilePath)
+		if sqlitePath == "" {
+			sqlitePath = strings.TrimSpace(conn.Host)
+		}
+		if sqlitePath == "" {
+			return "", emitErr(fmt.Errorf("SQLite file path is empty"))
+		}
+		if binPath, _, err := resolveBackupToolPathWithDriver("sqlite", opts.ToolPath, "", "sqlite3"); err == nil {
 			if isDHubPortableTool(binPath) {
 				if err := s.backupDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, opts); err != nil {
 					_ = os.Remove(filePath)
@@ -902,7 +925,7 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 					dotCmd = dotCmd + " " + strings.Join(safeTables, " ")
 				}
 			}
-			cmdArgs := []string{conn.FilePath, dotCmd}
+			cmdArgs := []string{sqlitePath, dotCmd}
 			cmd := execCommandContext(ctx, binPath, cmdArgs...)
 			var stderr bytes.Buffer
 			cmd.Stdout = outFile
@@ -912,7 +935,7 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 			if runErr != nil {
 				return "", emitErr(fmt.Errorf("sqlite3 dump failed: %s", strings.TrimSpace(stderr.String())))
 			}
-		} else if conn.FilePath != "" {
+		} else {
 			if strings.TrimSpace(opts.ToolPath) != "" {
 				return "", emitErr(fmt.Errorf("custom backup executable not found at: %s", opts.ToolPath))
 			}
@@ -963,30 +986,57 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 		}
 
 	case "redis":
-		binPath, _, err := resolveBackupToolPathWithDriver("redis", opts.ToolPath, "please install redis-tools or set a custom path", "redis-cli")
-		if err != nil {
-			return "", emitErr(err)
-		}
-		host := strings.TrimSpace(conn.Host)
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		port := conn.Port
-		if port <= 0 {
-			port = 6379
-		}
-		args := []string{"-h", host, "-p", strconv.Itoa(port), "--rdb", filePath}
-		cmd := execCommandContext(ctx, binPath, args...)
-		cmd.Env = os.Environ()
-		if conn.Password != "" {
-			cmd.Env = append(cmd.Env, "REDISCLI_AUTH="+conn.Password)
-		}
-		if out, err := runCommandWithConsole(cmd, logWriter); err != nil {
-			msg := strings.TrimSpace(string(out))
-			if msg == "" {
-				msg = err.Error()
+		if opts.Format == "rdb" || strings.HasSuffix(strings.ToLower(filePath), ".rdb") {
+			binPath, _, err := resolveBackupToolPathWithDriver("redis", opts.ToolPath, "please install redis-tools or set a custom path", "redis-cli")
+			if err != nil {
+				return "", emitErr(err)
 			}
-			return "", fmt.Errorf("redis-cli --rdb failed: %s", msg)
+			host := strings.TrimSpace(conn.Host)
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			port := conn.Port
+			if port <= 0 {
+				port = 6379
+			}
+			args := []string{"-h", host, "-p", strconv.Itoa(port)}
+			if strings.TrimSpace(conn.Username) != "" {
+				args = append(args, "--user", strings.TrimSpace(conn.Username))
+			}
+			sslModeLower := strings.ToLower(strings.TrimSpace(conn.SSLMode))
+			if sslModeLower != "" && sslModeLower != "disable" && sslModeLower != "disabled" {
+				args = append(args, "--tls")
+				if strings.TrimSpace(conn.SSLCAPath) != "" {
+					args = append(args, "--cacert", strings.TrimSpace(conn.SSLCAPath))
+				}
+				if strings.TrimSpace(conn.SSLCertPath) != "" {
+					args = append(args, "--cert", strings.TrimSpace(conn.SSLCertPath))
+				}
+				if strings.TrimSpace(conn.SSLKeyPath) != "" {
+					args = append(args, "--key", strings.TrimSpace(conn.SSLKeyPath))
+				}
+				if sslModeLower == "require" || sslModeLower == "required" {
+					args = append(args, "--insecure")
+				}
+			}
+			args = append(args, "--rdb", filePath)
+			cmd := execCommandContext(ctx, binPath, args...)
+			cmd.Env = os.Environ()
+			if conn.Password != "" {
+				cmd.Env = append(cmd.Env, "REDISCLI_AUTH="+conn.Password)
+			}
+			if out, err := runCommandWithConsole(cmd, logWriter); err != nil {
+				msg := strings.TrimSpace(string(out))
+				if msg == "" {
+					msg = err.Error()
+				}
+				return "", emitErr(fmt.Errorf("redis-cli --rdb failed: %s", msg))
+			}
+			break
+		}
+		if err := s.backupRedisPortable(ctx, conn, connectionID, database, filePath, opts); err != nil {
+			_ = os.Remove(filePath)
+			return "", emitErr(err)
 		}
 
 	case "mssql":
@@ -1038,9 +1088,6 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 		}
 
 	case "oracle":
-		if _, _, err := resolveBackupToolPathWithDriver("oracle", opts.ToolPath, "please install Oracle Client (sqlplus), or click 'Download Tool' in the Backup modal", "sqlplus"); err != nil {
-			return "", emitErr(err)
-		}
 		if err := s.backupDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, opts); err != nil {
 			_ = os.Remove(filePath)
 			return "", emitErr(err)
@@ -1503,36 +1550,27 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 		}
 
 	case "oracle":
-		if _, _, err := resolveBackupToolPathWithDriver("oracle", opts.ToolPath, "please install Oracle Client (sqlplus), or click 'Download Tool' in the Restore modal", "sqlplus"); err != nil {
-			return "", emitErr(err)
-		}
 		if err := s.restoreDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, totalBytes); err != nil {
 			return "", emitErr(fmt.Errorf("oracle restore failed: %w", err))
 		}
 
 	case "redis":
-		if strings.HasSuffix(strings.ToLower(filePath), ".rdb") {
-			return "", emitErr(fmt.Errorf("binary .rdb snapshots cannot be restored over the Redis protocol; place the .rdb file in the Redis server's dir/dbfilename and restart, or restore a .txt/.redis command script"))
+		lowerRestorePath := strings.ToLower(filePath)
+		if strings.HasSuffix(lowerRestorePath, ".rdb") {
+			return "", emitErr(fmt.Errorf("binary .rdb snapshots cannot be restored over the Redis protocol; place the .rdb file in the Redis server's dir/dbfilename and restart, or restore a .rdump / .rdump.gz / .redis / .txt backup"))
 		}
-		rawBytes, rErr := os.ReadFile(filePath)
-		if rErr != nil {
-			return "", emitErr(fmt.Errorf("failed to read Redis restore file: %w", rErr))
+		if strings.HasSuffix(lowerRestorePath, ".rdump") || strings.HasSuffix(lowerRestorePath, ".rdump.gz") {
+			if err := s.restoreRedisPortable(ctx, conn, connectionID, database, filePath, totalBytes); err != nil {
+				return "", emitErr(fmt.Errorf("redis restore failed: %w", err))
+			}
+			break
 		}
 		drv, dErr := s.sessions.GetOrConnect(ctx, connectionID)
 		if dErr != nil {
 			return "", emitErr(dErr)
 		}
-		res, eErr := drv.Execute(ctx, driver.QueryRequest{
-			ExecutionID:  fmt.Sprintf("restore-redis-%d", time.Now().UnixNano()),
-			ConnectionID: connectionID,
-			Database:     database,
-			SQL:          string(rawBytes),
-		})
-		if eErr != nil {
-			return "", emitErr(fmt.Errorf("redis restore failed: %w", eErr))
-		}
-		if res != nil && res.Error != "" {
-			return "", emitErr(fmt.Errorf("redis restore failed: %s", res.Error))
+		if err := s.restoreRedisScript(ctx, drv, connectionID, database, filePath, totalBytes); err != nil {
+			return "", emitErr(err)
 		}
 
 	default:

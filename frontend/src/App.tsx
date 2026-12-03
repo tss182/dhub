@@ -18,6 +18,7 @@ import { ResultChartPanel } from './components/grid/ResultChartPanel';
 import { VectorSearchPanel, VectorSearchStats } from './components/grid/VectorSearchPanel';
 import { VectorPcaChart } from './components/grid/VectorPcaChart';
 import { isVectorColumn } from './components/grid/gridFormatters';
+import { sqliteSequenceCheckSql, sqliteTruncateSql } from './utils/sqliteSql';
 
 const SqlWorksheet = lazy(() =>
   import('./components/editor/SqlWorksheet').then((m) => ({ default: m.SqlWorksheet }))
@@ -858,8 +859,25 @@ export function App() {
     if (driver === 'postgres') {
       sql = `TRUNCATE TABLE ${fullTablePath} RESTART IDENTITY;`;
     } else if (driver === 'sqlite') {
-      const escapedLiteral = tableName.replace(/'/g, "''");
-      sql = `DELETE FROM ${quoteSqlIdentifier(driver, tableName)}; DELETE FROM sqlite_sequence WHERE name = '${escapedLiteral}';`;
+      try {
+        const seqCheckRes = await QueryService.ExecuteQuery({
+          executionId: 'truncate-seq-check-' + Date.now(),
+          connectionId: tab.connectionId,
+          database: targetDb,
+          schema: targetSchema,
+          sql: sqliteSequenceCheckSql(targetDb),
+          limit: 1,
+          offset: 0,
+        } as any);
+        if (seqCheckRes?.error) {
+          throw new Error(seqCheckRes.error);
+        }
+        const hasSequence = Array.isArray(seqCheckRes?.rows) && seqCheckRes.rows.length > 0;
+        sql = sqliteTruncateSql(targetDb, tableName, hasSequence);
+      } catch (err: any) {
+        alertError(err?.message || String(err), 'Failed to Truncate Table');
+        return;
+      }
     } else if (driver === 'mongodb') {
       const collRef = /^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)
         ? `db.${tableName}`
@@ -905,6 +923,19 @@ export function App() {
         isQdrant ? 'Collection Cleared' : isElasticsearch ? 'Index Cleared' : 'Table Truncated'
       );
     } catch (err: any) {
+      if (driver === 'sqlite' && sql.startsWith('BEGIN;')) {
+        try {
+          await QueryService.ExecuteQuery({
+            executionId: 'truncate-rollback-' + Date.now(),
+            connectionId: tab.connectionId,
+            database: targetDb,
+            schema: targetSchema,
+            sql: 'ROLLBACK;',
+            limit: 1,
+            offset: 0,
+          } as any);
+        } catch {}
+      }
       alertError(
         err?.message || String(err),
         isQdrant ? 'Failed to Clear Collection' : isElasticsearch ? 'Failed to Clear Index' : 'Failed to Truncate Table'

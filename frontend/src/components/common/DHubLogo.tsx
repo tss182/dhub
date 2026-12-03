@@ -96,8 +96,8 @@ export const DHubLogo: React.FC<DHubLogoProps> = ({
     >
       <defs>
         <linearGradient id={bgGradId} x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#2268c5" />
-          <stop offset="100%" stopColor="#1e5db3" />
+          <stop offset="0%" stopColor="#16a34a" />
+          <stop offset="100%" stopColor="#15803d" />
         </linearGradient>
         <linearGradient id={borderGradId} x1="0%" y1="0%" x2="100%" y2="100%">
           <stop offset="0%" stopColor="#ffffff" stopOpacity="0.18" />

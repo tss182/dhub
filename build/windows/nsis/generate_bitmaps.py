@@ -9,17 +9,17 @@ w, h = 164, 314
 banner = Image.new('RGB', (w, h), (18, 22, 34))
 draw = ImageDraw.Draw(banner)
 
-# Vertical dark gradient from (16, 20, 32) to (26, 34, 52)
+# Vertical dark gradient from (14, 24, 18) to (22, 38, 28)
 for y in range(h):
     ratio = y / h
-    r = int(16 + (30 - 16) * ratio)
-    g = int(20 + (42 - 20) * ratio)
-    b = int(34 + (66 - 34) * ratio)
+    r = int(14 + (22 - 14) * ratio)
+    g = int(24 + (38 - 24) * ratio)
+    b = int(18 + (28 - 18) * ratio)
     draw.line([(0, y), (w, y)], fill=(r, g, b))
 
 # Subtle decorative accent lines at bottom
-draw.line([(16, h - 35), (w - 16, h - 35)], fill=(45, 60, 95), width=1)
-draw.line([(16, h - 33), (80, h - 33)], fill=(59, 130, 246), width=2)
+draw.line([(16, h - 35), (w - 16, h - 35)], fill=(34, 84, 54), width=1)
+draw.line([(16, h - 33), (80, h - 33)], fill=(22, 163, 74), width=2)
 
 # Place resized icon centered at top
 icon_size = 80
@@ -37,12 +37,12 @@ hw, hh = 150, 57
 header = Image.new('RGB', (hw, hh), (255, 255, 255))
 hdraw = ImageDraw.Draw(header)
 
-# Gradient from white to subtle light blue/gray on right
+# Gradient from white to subtle light green/gray on right
 for x in range(hw):
     ratio = x / hw
     r = int(255 - 12 * ratio)
-    g = int(255 - 8 * ratio)
-    b = int(255 - 2 * ratio)
+    g = int(255 - 4 * ratio)
+    b = int(255 - 10 * ratio)
     hdraw.line([(x, 0), (x, hh)], fill=(r, g, b))
 
 h_icon_size = 44

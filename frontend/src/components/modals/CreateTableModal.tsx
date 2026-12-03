@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { ConnectionConfig, ColumnMeta, CheckConstraintMeta, ForeignKeyMeta, TriggerMeta, resolveConnectionEnv } from '../../types/domain';
 import { quoteSqlIdentifier } from '../../utils/sqlIdentifier';
+import { sqliteQuoteIdentifier } from '../../utils/sqliteSql';
 import { detectPgVectorColumnKind, getOpclassFor, getMaxIndexDimsForKind } from '../../utils/pgvector';
 import { IndexMeta } from '../../../bindings/dhub/internal/driver/models';
 import { QueryService, SchemaService } from '../../../bindings/dhub/internal/services';
@@ -670,16 +671,24 @@ function generateTriggerDDL({
     return `CREATE TRIGGER ${schemaPrefix}${qMs(trgName)} ON ${schemaPrefix}${qMs(tableName)}\n${timing} ${event}\nAS\n${actionBody};`;
   } else {
     // SQLite
+    const qi = sqliteQuoteIdentifier;
     const actionBody = body
       ? /^BEGIN\b/i.test(body)
         ? body
         : `BEGIN\n  ${body};\nEND`
       : 'BEGIN\n  -- trigger body\nEND';
-    return `CREATE TRIGGER "${trgName}" ${timing} ${event} ON "${tableName}"\nFOR EACH ROW\n${actionBody};`;
+    return `CREATE TRIGGER ${qi(trgName)} ${timing} ${event} ON ${qi(tableName)}\nFOR EACH ROW\n${actionBody};`;
   }
 }
 
-function generateAlterSql({
+export interface AlterSqlResult {
+  sql: string;
+  requiresRebuild: boolean;
+  rebuildReasons: string[];
+  validationErrors: string[];
+}
+
+export function generateAlterSql({
   driver,
   database,
   targetSchema,
@@ -717,8 +726,10 @@ function generateAlterSql({
   originalPrimaryKeys: string[];
   originalTableComment: string;
   tableComment: string;
-}): string {
+}): AlterSqlResult {
   const statements: string[] = [];
+  const rebuildReasons: string[] = [];
+  const validationErrors: string[] = [];
   const cleanTable = newTableName.trim() || initialTableName;
   const isMySQL = driver === 'mysql' || driver === 'mariadb';
   const isPostgres = driver === 'postgres';
@@ -1453,47 +1464,157 @@ function generateAlterSql({
       statements.push(`RENAME TABLE ${chTarget} TO ${chPrefix}${qMy(cleanTable)};`);
     }
   } else {
+    const qi = sqliteQuoteIdentifier;
+    const activeTable = cleanTable;
+    const formatSqliteDefault = (raw: string): string => {
+      const val = raw.trim();
+      if (val.toUpperCase() === 'CURRENT_TIMESTAMP' || val.toUpperCase() === 'NULL' || !isNaN(Number(val))) {
+        return val;
+      }
+      if (val.startsWith("'") && val.endsWith("'")) {
+        return val;
+      }
+      return `'${val.replace(/'/g, "''")}'`;
+    };
+
+    // 1. Table rename first so subsequent DDL targets the new table name
+    if (cleanTable !== initialTableName) {
+      statements.push(`ALTER TABLE ${qi(initialTableName)} RENAME TO ${qi(cleanTable)};`);
+    }
+
+    // 2. Dropped columns (SQLite >= 3.35)
+    originalColumns.forEach((orig) => {
+      const stillExists = validNewCols.some(
+        (c) => c.originalName === orig.name || c.name.trim().toLowerCase() === orig.name.toLowerCase()
+      );
+      if (!stillExists) {
+        statements.push(`ALTER TABLE ${qi(activeTable)} DROP COLUMN ${qi(orig.name)};`);
+      }
+    });
+
+    // 3. Added & modified columns
     validNewCols.forEach((col) => {
       const colName = col.name.trim();
       const origMatch = originalColumns.find(
         (o) => o.name === col.originalName || o.name.toLowerCase() === colName.toLowerCase()
       );
       if (!origMatch) {
-        let colDef = `"${colName}" ${col.dataType.toUpperCase()}`;
-        if (col.isNotNull || col.isPrimaryKey) colDef += ' NOT NULL DEFAULT ""';
-        statements.push(`ALTER TABLE "${initialTableName}" ADD COLUMN ${colDef};`);
-      } else if (origMatch.name !== colName) {
-        statements.push(`ALTER TABLE "${initialTableName}" RENAME COLUMN "${origMatch.name}" TO "${colName}";`);
+        if (col.isPrimaryKey) {
+          validationErrors.push(
+            `Column "${colName}": SQLite does not support adding a PRIMARY KEY column with ALTER TABLE (requires table rebuild).`
+          );
+          return;
+        }
+        const rawDefault = col.defaultValue.trim();
+        if (col.isNotNull && (!rawDefault || rawDefault.toUpperCase() === 'NULL')) {
+          validationErrors.push(
+            `Column "${colName}": SQLite requires a default value for a NOT NULL column added with ALTER TABLE`
+          );
+          return;
+        }
+        let colDef = `${qi(colName)} ${col.dataType.toUpperCase()}`;
+        if (col.lengthOrValues.trim()) {
+          colDef += `(${col.lengthOrValues.trim()})`;
+        }
+        if (col.isNotNull) {
+          colDef += ' NOT NULL';
+        }
+        if (rawDefault) {
+          colDef += ` DEFAULT ${formatSqliteDefault(rawDefault)}`;
+        }
+        statements.push(`ALTER TABLE ${qi(activeTable)} ADD COLUMN ${colDef};`);
+      } else {
+        if (origMatch.name !== colName) {
+          statements.push(`ALTER TABLE ${qi(activeTable)} RENAME COLUMN ${qi(origMatch.name)} TO ${qi(colName)};`);
+        }
+        const origParsed = parseColumnType(origMatch.dataType);
+        const typeChanged =
+          origParsed.baseType !== col.dataType.toUpperCase() ||
+          origParsed.lengthOrValues !== col.lengthOrValues.trim();
+        const nullChanged = !origMatch.isNullable !== col.isNotNull;
+        const defaultChanged = (origMatch.defaultValue || '').trim() !== col.defaultValue.trim();
+        const origIsPk = Boolean(origMatch.isPrimaryKey || originalPrimaryKeys.includes(origMatch.name));
+        const pkAttrChanged =
+          origIsPk !== col.isPrimaryKey || Boolean(origMatch.isAutoIncrement) !== Boolean(col.isAutoIncrement);
+
+        if (typeChanged) rebuildReasons.push(`column "${colName}" type`);
+        if (nullChanged) rebuildReasons.push(`column "${colName}" NOT NULL`);
+        if (defaultChanged) rebuildReasons.push(`column "${colName}" default`);
+        if (pkAttrChanged) rebuildReasons.push(`column "${colName}" primary key`);
+      }
+    });
+
+    const newPkCols = validNewCols.filter((c) => c.isPrimaryKey).map((c) => c.name.trim());
+    const tablePkChanged =
+      originalPrimaryKeys.length !== newPkCols.length ||
+      originalPrimaryKeys.some((pk, i) => pk !== newPkCols[i]);
+    if (tablePkChanged && !rebuildReasons.some((r) => r.includes('primary key'))) {
+      rebuildReasons.push('PRIMARY KEY');
+    }
+
+    // 4. SQLite Indexes: drop removed or modified, then create without IF NOT EXISTS
+    originalIndexes.forEach((origIdx) => {
+      if (origIdx.isPrimary) return;
+      const stillExists = indexes.some(
+        (ix) => ix.originalName === origIdx.name || ix.name.trim() === origIdx.name
+      );
+      if (!stillExists && origIdx.name) {
+        statements.push(`DROP INDEX IF EXISTS ${qi(origIdx.name)};`);
       }
     });
 
     indexes.forEach((idx) => {
-      const validCols = idx.columns.filter((c) => c.name.trim());
+      const validCols = idx.columns.filter(
+        (c) => c.name.trim() && validNewCols.some((nc) => nc.name.trim() === c.name.trim())
+      );
       if (validCols.length === 0) return;
-      const idxName = idx.name.trim() || `idx_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
+      const autoPrefix = idx.type === 'UNIQUE' ? 'uk' : 'idx';
+      const idxName = idx.name.trim() || `${autoPrefix}_${activeTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
       const uniqueKw = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
-      const cols = validCols.map((c) => `"${c.name.trim()}" ${c.order}`).join(', ');
-      statements.push(`CREATE ${uniqueKw}INDEX IF NOT EXISTS "${idxName}" ON "${cleanTable}" (${cols});`);
+      const cols = validCols
+        .map((c) => (c.order === 'DESC' ? `${qi(c.name.trim())} DESC` : qi(c.name.trim())))
+        .join(', ');
+      const origMatch = originalIndexes.find(
+        (o) => !o.isPrimary && (o.name === idx.originalName || o.name === idxName)
+      );
+      if (!origMatch) {
+        statements.push(`CREATE ${uniqueKw}INDEX ${qi(idxName)} ON ${qi(activeTable)} (${cols});`);
+      } else {
+        const origColsSig = (origMatch.columns || [])
+          .map((c, i) => `${c}:${origMatch.descending?.[i] ? 'DESC' : 'ASC'}`)
+          .join(',');
+        const newColsSig = validCols
+          .map((c) => `${c.name.trim()}:${c.order === 'DESC' ? 'DESC' : 'ASC'}`)
+          .join(',');
+        if (
+          origMatch.name !== idxName ||
+          origColsSig !== newColsSig ||
+          Boolean(origMatch.isUnique) !== (idx.type === 'UNIQUE')
+        ) {
+          statements.push(`DROP INDEX IF EXISTS ${qi(origMatch.name)};`);
+          statements.push(`CREATE ${uniqueKw}INDEX ${qi(idxName)} ON ${qi(activeTable)} (${cols});`);
+        }
+      }
     });
 
-    // SQLite Triggers
+    // 5. SQLite Triggers
     originalTriggers.forEach((origTrg) => {
       const stillExists = triggers.some(
         (t) => t.originalName === origTrg.name || t.name.trim() === origTrg.name
       );
       if (!stillExists && origTrg.name) {
-        statements.push(`DROP TRIGGER IF EXISTS "${origTrg.name}";`);
+        statements.push(`DROP TRIGGER IF EXISTS ${qi(origTrg.name)};`);
       }
     });
 
     triggers.forEach((trg) => {
       if (!trg.name.trim() && !trg.statement.trim()) return;
-      const trgName = trg.name.trim() || `trg_${cleanTable}_${trg.event.toLowerCase()}`;
+      const trgName = trg.name.trim() || `trg_${activeTable}_${trg.event.toLowerCase()}`;
       const origMatch = originalTriggers.find(
         (o) => o.name === trg.originalName || o.name === trg.name.trim()
       );
       if (!origMatch) {
-        statements.push(generateTriggerDDL({ driver, database, targetSchema, tableName: cleanTable, trigger: trg }));
+        statements.push(generateTriggerDDL({ driver, database, targetSchema, tableName: activeTable, trigger: trg }));
       } else {
         const changed =
           origMatch.name !== trgName ||
@@ -1501,34 +1622,69 @@ function generateAlterSql({
           origMatch.event.toUpperCase() !== trg.event.toUpperCase() ||
           origMatch.statement.trim() !== trg.statement.trim();
         if (changed) {
-          statements.push(`DROP TRIGGER IF EXISTS "${origMatch.name}";`);
-          statements.push(generateTriggerDDL({ driver, database, targetSchema, tableName: cleanTable, trigger: trg }));
+          statements.push(`DROP TRIGGER IF EXISTS ${qi(origMatch.name)};`);
+          statements.push(generateTriggerDDL({ driver, database, targetSchema, tableName: activeTable, trigger: trg }));
         }
       }
     });
 
+    // 6. CHECK constraints & Foreign Keys (require table rebuild in SQLite)
+    const checksChanged =
+      checkConstraints.length !== originalCheckConstraints.length ||
+      checkConstraints.some((chk) => {
+        const orig = originalCheckConstraints.find(
+          (o) => o.name === chk.originalName || o.name === chk.name.trim()
+        );
+        return !orig || orig.clause.trim() !== chk.clause.trim() || orig.name !== chk.name.trim();
+      });
+    if (checksChanged) {
+      rebuildReasons.push('CHECK constraints');
+    }
+
     const fksChanged =
       foreignKeys.length !== originalForeignKeys.length ||
       foreignKeys.some((fk) => {
-        const orig = originalForeignKeys.find((o) => o.constraintName === fk.originalName || o.constraintName === fk.name);
-        return !orig || orig.columnName !== fk.columnName || orig.refTable !== fk.refTable || orig.refColumn !== fk.refColumn;
+        const orig = originalForeignKeys.find(
+          (o) => o.constraintName === fk.originalName || o.constraintName === fk.name.trim()
+        );
+        if (!orig) return true;
+        const origCols = orig.columns?.length ? orig.columns.join(',') : orig.columnName;
+        const origRefs = orig.refColumns?.length ? orig.refColumns.join(',') : orig.refColumn;
+        return (
+          orig.constraintName !== (fk.name.trim() || orig.constraintName) ||
+          origCols !== fkColumnLists(fk).cols.join(',') ||
+          orig.refTable !== fk.refTable.trim() ||
+          origRefs !== fkColumnLists(fk).refs.join(',') ||
+          (orig.onUpdate || 'NO ACTION').toUpperCase() !== (fk.onUpdate || 'NO ACTION').toUpperCase() ||
+          (orig.onDelete || 'NO ACTION').toUpperCase() !== (fk.onDelete || 'NO ACTION').toUpperCase()
+        );
       });
     if (fksChanged) {
-      statements.push(`-- Note: SQLite does not support ALTER TABLE ADD/DROP FOREIGN KEY directly.`);
-    }
-
-    if (cleanTable !== initialTableName) {
-      statements.push(`ALTER TABLE "${initialTableName}" RENAME TO "${cleanTable}";`);
+      rebuildReasons.push('FOREIGN KEY constraints');
     }
   }
 
-  if (statements.length === 0) {
-    return `-- No changes detected for table "${initialTableName}"`;
+  const requiresRebuild = rebuildReasons.length > 0;
+  const warningLines: string[] = [];
+  validationErrors.forEach((err) => {
+    warningLines.push(`-- ERROR: ${err}`);
+  });
+  if (requiresRebuild) {
+    warningLines.push(
+      `-- WARNING: SQLite does not support altering ${rebuildReasons.join(', ')} via ALTER TABLE (requires table rebuild).`
+    );
   }
-  if (isPostgres && statements.length > 1 && !statements.some((s) => /\bCONCURRENTLY\b/i.test(s))) {
-    return `BEGIN;\n${statements.join('\n')}\nCOMMIT;`;
+
+  let sql = '';
+  if (statements.length === 0 && warningLines.length === 0) {
+    sql = `-- No changes detected for table "${initialTableName}"`;
+  } else if (isPostgres && statements.length > 1 && !statements.some((s) => /\bCONCURRENTLY\b/i.test(s))) {
+    sql = `BEGIN;\n${statements.join('\n')}\nCOMMIT;`;
+  } else {
+    sql = [...warningLines, ...statements].join('\n');
   }
-  return statements.join('\n');
+
+  return { sql, requiresRebuild, rebuildReasons, validationErrors };
 }
 
 function generateCreateTableSql({
@@ -2627,28 +2783,53 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
     }
   };
 
+  const alterResult = useMemo<AlterSqlResult | null>(() => {
+    if (!isEditMode) return null;
+    return generateAlterSql({
+      driver,
+      database,
+      targetSchema,
+      initialTableName,
+      newTableName: tableName,
+      originalColumns,
+      columns,
+      originalIndexes,
+      indexes,
+      originalCheckConstraints,
+      checkConstraints,
+      originalForeignKeys,
+      foreignKeys,
+      originalTriggers,
+      triggers,
+      originalPrimaryKeys,
+      originalTableComment,
+      tableComment,
+    });
+  }, [
+    isEditMode,
+    tableName,
+    columns,
+    indexes,
+    checkConstraints,
+    foreignKeys,
+    triggers,
+    database,
+    targetSchema,
+    tableComment,
+    driver,
+    initialTableName,
+    originalColumns,
+    originalIndexes,
+    originalCheckConstraints,
+    originalForeignKeys,
+    originalTriggers,
+    originalPrimaryKeys,
+    originalTableComment,
+  ]);
+
   const generatedSql = useMemo(() => {
-    if (isEditMode) {
-      return generateAlterSql({
-        driver,
-        database,
-        targetSchema,
-        initialTableName,
-        newTableName: tableName,
-        originalColumns,
-        columns,
-        originalIndexes,
-        indexes,
-        originalCheckConstraints,
-        checkConstraints,
-        originalForeignKeys,
-        foreignKeys,
-        originalTriggers,
-        triggers,
-        originalPrimaryKeys,
-        originalTableComment,
-        tableComment,
-      });
+    if (alterResult) {
+      return alterResult.sql;
     }
 
     return generateCreateTableSql({
@@ -2668,6 +2849,7 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
       tableComment,
     });
   }, [
+    alterResult,
     tableName,
     columns,
     indexes,
@@ -2682,15 +2864,6 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
     collation,
     tableComment,
     driver,
-    isEditMode,
-    initialTableName,
-    originalColumns,
-    originalIndexes,
-    originalCheckConstraints,
-    originalForeignKeys,
-    originalTriggers,
-    originalPrimaryKeys,
-    originalTableComment,
   ]);
 
   const handleCopySql = () => {
@@ -2788,6 +2961,19 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
     const cleanTable = tableName.trim();
     if (!cleanTable) {
       alertWarning('Please enter a valid table name.', 'Missing Table Name');
+      return;
+    }
+
+    if (alterResult && alterResult.validationErrors.length > 0) {
+      alertWarning(alterResult.validationErrors[0], 'Invalid SQLite ALTER TABLE');
+      return;
+    }
+
+    if (alterResult?.requiresRebuild) {
+      alertWarning(
+        `SQLite does not support altering ${alterResult.rebuildReasons.join(', ')} via ALTER TABLE (requires table rebuild).`,
+        'Table Rebuild Required'
+      );
       return;
     }
 
@@ -4810,11 +4996,49 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
                     <Copy className="w-3.5 h-3.5" />
                   )}
                 </button>
-                <span title="Valid DDL statement" className="flex items-center">
-                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                </span>
+                {alterResult && (alterResult.validationErrors.length > 0 || alterResult.requiresRebuild) ? (
+                  <span
+                    title={
+                      alterResult.validationErrors[0] ||
+                      `SQLite table rebuild required for: ${alterResult.rebuildReasons.join(', ')}`
+                    }
+                    className="flex items-center"
+                  >
+                    <AlertCircle
+                      className={`w-3.5 h-3.5 ${
+                        alterResult.validationErrors.length > 0 ? 'text-red-400' : 'text-amber-400'
+                      }`}
+                    />
+                  </span>
+                ) : (
+                  <span title="Valid DDL statement" className="flex items-center">
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  </span>
+                )}
               </div>
             </div>
+
+            {alterResult && (alterResult.validationErrors.length > 0 || alterResult.requiresRebuild) && (
+              <div
+                className={`px-3 py-1.5 text-[11px] border-b border-[#393b40]/60 flex items-start gap-2 ${
+                  alterResult.validationErrors.length > 0
+                    ? 'bg-red-950/40 text-red-300'
+                    : 'bg-amber-950/40 text-amber-300'
+                }`}
+              >
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  {alterResult.validationErrors.map((err, i) => (
+                    <div key={`err-${i}`}>{err}</div>
+                  ))}
+                  {alterResult.requiresRebuild && (
+                    <div>
+                      SQLite does not support altering {alterResult.rebuildReasons.join(', ')} via ALTER TABLE (requires table rebuild; Save is disabled).
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {showPreviewPane && (
               <div className="h-44 bg-[#141517] overflow-auto p-3 font-mono text-[11px] leading-relaxed text-[#a9b7c6] border-b border-[#393b40]/50">
@@ -4837,7 +5061,10 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
               <button
                 type="button"
                 onClick={() => handleSave()}
-                disabled={isSubmitting}
+                disabled={
+                  isSubmitting ||
+                  Boolean(alterResult && (alterResult.requiresRebuild || alterResult.validationErrors.length > 0))
+                }
                 className="px-5 py-1 rounded bg-[#3574f0] hover:bg-[#3068d9] active:bg-[#2b5ec2] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:pointer-events-none"
               >
                 {isSubmitting ? 'Applying...' : 'OK'}

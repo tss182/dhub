@@ -8,14 +8,21 @@ import (
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,6 +30,9 @@ import (
 	"dhub/internal/app"
 	"dhub/internal/config"
 	"dhub/internal/driver"
+	redisdriver "dhub/internal/driver/redis"
+	"dhub/internal/store"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 const dhubPortableToolMarker = "DHUB_PORTABLE_BACKUP_TOOL_V1"
@@ -75,7 +85,7 @@ func getBackupToolCandidates(driverName, mode, filePath string) (primary string,
 	case "mssql":
 		return "sqlcmd", []string{"sqlcmd"}, "SQL Server Command Line Tools (sqlcmd)"
 	case "oracle":
-		return "sqlplus", []string{"sqlplus"}, "Oracle Client Tools (sqlplus / Portable Dump)"
+		return "", nil, "Oracle Portable SQL Engine (Built-in Go)"
 	case "sqlite":
 		return "sqlite3", []string{"sqlite3"}, "SQLite Command Line Shell (sqlite3)"
 	case "clickhouse":
@@ -86,7 +96,10 @@ func getBackupToolCandidates(driverName, mode, filePath string) (primary string,
 		}
 		return "mongodump", []string{"mongodump"}, "MongoDB Database Tools (mongodump & mongorestore)"
 	case "redis":
-		return "redis-cli", []string{"redis-cli"}, "Redis CLI (redis-cli)"
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(filePath)), ".rdb") {
+			return "redis-cli", []string{"redis-cli"}, "Redis CLI (redis-cli --rdb)"
+		}
+		return "", nil, "Redis Portable Dump Engine (Built-in Go)"
 	case "qdrant":
 		return "", nil, "Qdrant Snapshots (Built-in HTTP API)"
 	case "elasticsearch", "es":
@@ -180,9 +193,16 @@ func (s *SchemaService) CheckBackupToolStatus(driverName, mode, filePath, custom
 	status := &BackupToolStatus{
 		Driver:        drv,
 		ToolName:      primary,
-		CanDownload:   drv == "mysql" || drv == "mariadb" || drv == "postgres" || drv == "mssql" || drv == "oracle" || drv == "sqlite" || drv == "mongodb",
+		CanDownload:   drv == "mysql" || drv == "mariadb" || drv == "postgres" || drv == "mssql" || drv == "sqlite" || drv == "mongodb",
 		DownloadLabel: fmt.Sprintf("Download %s", primary),
 		Description:   label,
+	}
+
+	if primary == "" && len(candidates) == 0 {
+		status.Installed = true
+		status.Source = "builtin"
+		status.DownloadLabel = ""
+		return status, nil
 	}
 
 	resolved, source, err := resolveBackupToolPathWithDriver(drv, customPath, "", candidates...)
@@ -208,7 +228,7 @@ func (s *SchemaService) DownloadBackupTool(driverName, mode string) (*BackupTool
 		drv = "mssql"
 	case "mongo":
 		drv = "mongodb"
-	case "postgres", "mysql", "mariadb", "sqlite", "mssql", "mongodb", "redis", "oracle", "clickhouse":
+	case "postgres", "mysql", "mariadb", "sqlite", "mssql", "mongodb", "redis", "clickhouse":
 	default:
 		return nil, fmt.Errorf("unsupported backup tool driver %q", driverName)
 	}
@@ -305,8 +325,6 @@ func getAllToolsForDriver(drv string) []string {
 		return []string{"pg_dump", "psql", "pg_restore"}
 	case "mssql":
 		return []string{"sqlcmd"}
-	case "oracle":
-		return []string{"sqlplus"}
 	case "sqlite":
 		return []string{"sqlite3"}
 	case "mongodb", "mongo":
@@ -628,6 +646,197 @@ func extractBinariesFromTarReader(tr *tar.Reader, targetDir string, wantedNames 
 
 // formatSQLValue formats a single cell value into a dialect-appropriate SQL literal for INSERT statements.
 func formatSQLValue(driverType string, v any) string {
+	return formatSQLValueWithColumn(driverType, v, "")
+}
+
+func isOracleBinaryColType(colType string) bool {
+	lower := strings.ToLower(strings.TrimSpace(colType))
+	return lower == "raw" || lower == "blob" || lower == "long raw" || lower == "longraw" ||
+		lower == "longvarraw" || lower == "varraw" || lower == "bfile" ||
+		lower == "ocibloblocator" || lower == "ocifilelocator" ||
+		strings.HasPrefix(lower, "raw(")
+}
+
+func formatOracleNormalizedString(val, colType string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(colType))
+	if isOracleBinaryColType(lower) && (strings.HasPrefix(val, "0x") || strings.HasPrefix(val, "0X")) {
+		hexStr := strings.ToUpper(val[2:])
+		if hexStr == "" {
+			if strings.Contains(lower, "blob") {
+				return "EMPTY_BLOB()", true
+			}
+			return "NULL", true
+		}
+		return fmt.Sprintf("HEXTORAW('%s')", hexStr), true
+	}
+	if strings.Contains(lower, "time zone") || strings.Contains(lower, "timestamptz") ||
+		strings.Contains(lower, "timestampltz") || strings.Contains(lower, "timestampeltz") {
+		tzVal := val
+		if strings.HasSuffix(tzVal, "Z") {
+			tzVal = strings.TrimSuffix(tzVal, "Z") + "+00:00"
+		}
+		if strings.Contains(tzVal, ".") {
+			return fmt.Sprintf("TO_TIMESTAMP_TZ('%s', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')", strings.ReplaceAll(tzVal, "'", "''")), true
+		}
+		return fmt.Sprintf("TO_TIMESTAMP_TZ('%s', 'YYYY-MM-DD HH24:MI:SS TZH:TZM')", strings.ReplaceAll(tzVal, "'", "''")), true
+	}
+	if strings.Contains(lower, "timestamp") {
+		if strings.Contains(val, ".") {
+			return fmt.Sprintf("TO_TIMESTAMP('%s', 'YYYY-MM-DD HH24:MI:SS.FF')", strings.ReplaceAll(val, "'", "''")), true
+		}
+		return fmt.Sprintf("TO_TIMESTAMP('%s', 'YYYY-MM-DD HH24:MI:SS')", strings.ReplaceAll(val, "'", "''")), true
+	}
+	if lower == "date" {
+		if len(val) == 10 {
+			return fmt.Sprintf("TO_DATE('%s', 'YYYY-MM-DD')", strings.ReplaceAll(val, "'", "''")), true
+		}
+		if len(val) >= 19 {
+			return fmt.Sprintf("TO_DATE('%s', 'YYYY-MM-DD HH24:MI:SS')", strings.ReplaceAll(val[:19], "'", "''")), true
+		}
+	}
+	return "", false
+}
+
+// buildOracleLargeBlobInsertPLSQL emits a PL/SQL block using DBMS_LOB.APPEND when any BLOB/binary
+// column exceeds Oracle's 2000-byte (4000 hex char) HEXTORAW SQL literal limit.
+func buildOracleLargeBlobInsertPLSQL(qualifiedTable, colHeader string, colTypes []string, row []any) (string, bool) {
+	type lobVar struct {
+		varName string
+		hexStr  string
+	}
+	var lobs []lobVar
+	vals := make([]string, len(row))
+	for i, v := range row {
+		var colType string
+		if i < len(colTypes) {
+			colType = colTypes[i]
+		}
+		if s, ok := v.(string); ok && isOracleBinaryColType(colType) && (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
+			hexStr := strings.ToUpper(s[2:])
+			if len(hexStr) > 4000 {
+				varName := fmt.Sprintf("v_blob_%d", len(lobs))
+				lobs = append(lobs, lobVar{varName: varName, hexStr: hexStr})
+				vals[i] = varName
+				continue
+			}
+		}
+		vals[i] = formatSQLValueWithColumn("oracle", v, colType)
+	}
+	if len(lobs) == 0 {
+		return "", false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("BEGIN\n  DECLARE\n")
+	for _, lv := range lobs {
+		sb.WriteString(fmt.Sprintf("    %s BLOB;\n", lv.varName))
+	}
+	sb.WriteString("  BEGIN\n")
+	for _, lv := range lobs {
+		sb.WriteString(fmt.Sprintf("    DBMS_LOB.CREATETEMPORARY(%s, TRUE);\n", lv.varName))
+		const maxHexChunk = 4000
+		for off := 0; off < len(lv.hexStr); off += maxHexChunk {
+			end := off + maxHexChunk
+			if end > len(lv.hexStr) {
+				end = len(lv.hexStr)
+			}
+			sb.WriteString(fmt.Sprintf("    DBMS_LOB.APPEND(%s, HEXTORAW('%s'));\n", lv.varName, lv.hexStr[off:end]))
+		}
+	}
+	sb.WriteString(fmt.Sprintf("    INSERT INTO %s (%s) VALUES (%s);\n", qualifiedTable, colHeader, strings.Join(vals, ", ")))
+	for _, lv := range lobs {
+		sb.WriteString(fmt.Sprintf("    DBMS_LOB.FREETEMPORARY(%s);\n", lv.varName))
+	}
+	sb.WriteString("  END;\nEND;\n/\n")
+	return sb.String(), true
+}
+
+func isSQLiteBinaryColType(colType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(colType))
+	return strings.Contains(upper, "BLOB") ||
+		strings.Contains(upper, "BINARY") ||
+		strings.Contains(upper, "BYTEA")
+}
+
+func isClickHouseNumericColType(colType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(colType))
+	for {
+		if strings.HasPrefix(upper, "NULLABLE(") && strings.HasSuffix(upper, ")") {
+			upper = strings.TrimSpace(upper[len("NULLABLE(") : len(upper)-1])
+			continue
+		}
+		if strings.HasPrefix(upper, "LOWCARDINALITY(") && strings.HasSuffix(upper, ")") {
+			upper = strings.TrimSpace(upper[len("LOWCARDINALITY(") : len(upper)-1])
+			continue
+		}
+		break
+	}
+	return strings.HasPrefix(upper, "INT") ||
+		strings.HasPrefix(upper, "UINT") ||
+		strings.HasPrefix(upper, "FLOAT") ||
+		strings.HasPrefix(upper, "DECIMAL") ||
+		upper == "BFLOAT16"
+}
+
+func isClickHouseCompositeColType(colType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(colType))
+	for strings.HasPrefix(upper, "LOWCARDINALITY(") && strings.HasSuffix(upper, ")") {
+		upper = strings.TrimSpace(upper[len("LOWCARDINALITY(") : len(upper)-1])
+	}
+	return strings.HasPrefix(upper, "ARRAY(") ||
+		strings.HasPrefix(upper, "MAP(") ||
+		strings.HasPrefix(upper, "TUPLE(")
+}
+
+func formatClickHouseCompositeValue(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "NULL"
+	case bool:
+		if val {
+			return "true"
+		}
+		return "false"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return fmt.Sprintf("%v", val)
+	case json.Number:
+		return val.String()
+	case string:
+		return escapeSQLString("clickhouse", val)
+	case []any:
+		parts := make([]string, len(val))
+		for i, elem := range val {
+			parts[i] = formatClickHouseCompositeValue(elem)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case []string:
+		parts := make([]string, len(val))
+		for i, elem := range val {
+			parts[i] = escapeSQLString("clickhouse", elem)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		// Sort keys for deterministic output
+		for i := 1; i < len(keys); i++ {
+			for j := i; j > 0 && keys[j-1] > keys[j]; j-- {
+				keys[j-1], keys[j] = keys[j], keys[j-1]
+			}
+		}
+		pairs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, escapeSQLString("clickhouse", k)+": "+formatClickHouseCompositeValue(val[k]))
+		}
+		return "{" + strings.Join(pairs, ", ") + "}"
+	default:
+		return escapeSQLString("clickhouse", fmt.Sprintf("%v", val))
+	}
+}
+
+func formatSQLValueWithColumn(driverType string, v any, colType string) string {
 	if v == nil {
 		return "NULL"
 	}
@@ -646,11 +855,46 @@ func formatSQLValue(driverType string, v any) string {
 		return "0"
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return fmt.Sprintf("%v", val)
+	case string:
+		if drv == "oracle" && colType != "" {
+			if formatted, ok := formatOracleNormalizedString(val, colType); ok {
+				return formatted
+			}
+		}
+		if drv == "sqlite" && isSQLiteBinaryColType(colType) && (strings.HasPrefix(val, "0x") || strings.HasPrefix(val, "0X")) {
+			hexPart := val[2:]
+			if hexPart == "" {
+				return "X''"
+			}
+			if _, err := hex.DecodeString(hexPart); err == nil {
+				return fmt.Sprintf("X'%s'", strings.ToUpper(hexPart))
+			}
+		}
+		if drv == "clickhouse" && colType != "" {
+			trimmed := strings.TrimSpace(val)
+			if isClickHouseNumericColType(colType) && trimmed != "" {
+				if _, err := strconv.ParseFloat(trimmed, 64); err == nil {
+					return trimmed
+				}
+			}
+			if isClickHouseCompositeColType(colType) && ((strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) || (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}"))) {
+				dec := json.NewDecoder(strings.NewReader(trimmed))
+				dec.UseNumber()
+				var parsed any
+				if err := dec.Decode(&parsed); err == nil {
+					return formatClickHouseCompositeValue(parsed)
+				}
+			}
+		}
+		return escapeSQLString(drv, val)
 	case []byte:
 		if len(val) == 0 {
+			if drv == "sqlite" && isSQLiteBinaryColType(colType) {
+				return "X''"
+			}
 			return "''"
 		}
-		if utf8.Valid(val) {
+		if utf8.Valid(val) && !(drv == "oracle" && isOracleBinaryColType(colType)) && !(drv == "sqlite" && isSQLiteBinaryColType(colType)) {
 			return escapeSQLString(drv, string(val))
 		}
 		hexStr := hex.EncodeToString(val)
@@ -670,6 +914,12 @@ func formatSQLValue(driverType string, v any) string {
 			return fmt.Sprintf("TO_TIMESTAMP('%s', 'YYYY-MM-DD HH24:MI:SS')", formatted)
 		}
 		return "'" + formatted + "'"
+	case []any, []string, map[string]any:
+		if drv == "clickhouse" {
+			return formatClickHouseCompositeValue(val)
+		}
+		s := fmt.Sprintf("%v", val)
+		return escapeSQLString(drv, s)
 	default:
 		s := fmt.Sprintf("%v", val)
 		return escapeSQLString(drv, s)
@@ -705,6 +955,315 @@ func escapeSQLString(driverType, s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+// sortTablesByFKDependencies orders tables topologically so referenced parent tables appear before
+// child tables, preserving the original order for independent tables and breaking cycles gracefully.
+func sortTablesByFKDependencies(
+	tables []driver.ObjectSummary,
+	defaultSchema string,
+	getStruct func(driver.ObjectSummary) *driver.TableStructure,
+) []driver.ObjectSummary {
+	if len(tables) <= 1 {
+		return tables
+	}
+	keyOf := func(schema, name string) string {
+		s := strings.TrimSpace(schema)
+		if s == "" {
+			s = defaultSchema
+		}
+		return strings.ToLower(s) + "." + strings.ToLower(strings.TrimSpace(name))
+	}
+
+	idxByKey := make(map[string]int, len(tables))
+	idxByName := make(map[string]int, len(tables))
+	for i, tbl := range tables {
+		k := keyOf(tbl.Schema, tbl.Name)
+		if _, exists := idxByKey[k]; !exists {
+			idxByKey[k] = i
+		}
+		n := strings.ToLower(strings.TrimSpace(tbl.Name))
+		if _, exists := idxByName[n]; !exists {
+			idxByName[n] = i
+		}
+	}
+
+	adj := make([][]int, len(tables))
+	inDegree := make([]int, len(tables))
+	seenEdge := make(map[[2]int]bool)
+
+	for childIdx, tbl := range tables {
+		ts := getStruct(tbl)
+		if ts == nil {
+			continue
+		}
+		for _, fk := range ts.ForeignKeys {
+			refKey := keyOf(fk.RefSchema, fk.RefTable)
+			parentIdx, ok := idxByKey[refKey]
+			if !ok {
+				parentIdx, ok = idxByName[strings.ToLower(strings.TrimSpace(fk.RefTable))]
+			}
+			if !ok || parentIdx == childIdx {
+				continue
+			}
+			edge := [2]int{parentIdx, childIdx}
+			if seenEdge[edge] {
+				continue
+			}
+			seenEdge[edge] = true
+			adj[parentIdx] = append(adj[parentIdx], childIdx)
+			inDegree[childIdx]++
+		}
+	}
+
+	ordered := make([]driver.ObjectSummary, 0, len(tables))
+	placed := make([]bool, len(tables))
+
+	for len(ordered) < len(tables) {
+		progressed := false
+		for i := range tables {
+			if !placed[i] && inDegree[i] == 0 {
+				placed[i] = true
+				ordered = append(ordered, tables[i])
+				for _, child := range adj[i] {
+					inDegree[child]--
+				}
+				progressed = true
+			}
+		}
+		if !progressed {
+			// Break any FK cycle by picking the earliest unplaced table.
+			for i := range tables {
+				if !placed[i] {
+					placed[i] = true
+					ordered = append(ordered, tables[i])
+					for _, child := range adj[i] {
+						inDegree[child]--
+					}
+					break
+				}
+			}
+		}
+	}
+	return ordered
+}
+
+// isClickHouseDataBearingEngine reports whether a ClickHouse table engine stores its own data
+// and is safe/meaningful to SELECT from and INSERT into during backup/restore.
+func isClickHouseDataBearingEngine(engine string) bool {
+	e := strings.ToLower(strings.TrimSpace(engine))
+	if e == "" {
+		return true
+	}
+	switch e {
+	case "view", "materializedview", "liveview", "windowview",
+		"dictionary", "distributed", "buffer", "null", "set", "join",
+		"url", "file", "kafka", "rabbitmq", "nats", "s3queue",
+		"mysql", "postgresql", "mongodb", "redis", "sqlite", "jdbc", "odbc",
+		"executable", "executablepool", "loop":
+		return false
+	default:
+		return true
+	}
+}
+
+func skipCHWSAndComments(s string, pos int) int {
+	for pos < len(s) {
+		c := s[pos]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			pos++
+			continue
+		}
+		if c == '-' && pos+1 < len(s) && s[pos+1] == '-' {
+			pos += 2
+			for pos < len(s) && s[pos] != '\n' {
+				pos++
+			}
+			continue
+		}
+		if c == '/' && pos+1 < len(s) && s[pos+1] == '*' {
+			pos += 2
+			for pos+1 < len(s) && !(s[pos] == '*' && s[pos+1] == '/') {
+				pos++
+			}
+			if pos+1 < len(s) {
+				pos += 2
+			}
+			continue
+		}
+		break
+	}
+	return pos
+}
+
+func readCHWord(s string, pos int) (word string, next int) {
+	pos = skipCHWSAndComments(s, pos)
+	start := pos
+	for pos < len(s) {
+		c := s[pos]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			pos++
+		} else {
+			break
+		}
+	}
+	return s[start:pos], pos
+}
+
+func readCHIdentSegment(s string, pos int) (unquoted string, rawStart, rawEnd int) {
+	pos = skipCHWSAndComments(s, pos)
+	if pos >= len(s) {
+		return "", pos, pos
+	}
+	rawStart = pos
+	if s[pos] == '`' || s[pos] == '"' {
+		q := s[pos]
+		pos++
+		var sb strings.Builder
+		for pos < len(s) {
+			if s[pos] == q {
+				if pos+1 < len(s) && s[pos+1] == q {
+					sb.WriteByte(q)
+					pos += 2
+					continue
+				}
+				pos++
+				break
+			}
+			sb.WriteByte(s[pos])
+			pos++
+		}
+		return sb.String(), rawStart, pos
+	}
+	for pos < len(s) {
+		c := s[pos]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			pos++
+		} else {
+			break
+		}
+	}
+	return s[rawStart:pos], rawStart, pos
+}
+
+// stripClickHouseSourceDBFromDDL removes the leading "<sourceDB>." qualifier from
+// CREATE [OR REPLACE] [MATERIALIZED] (TABLE|VIEW|LIVE VIEW|WINDOW VIEW|DICTIONARY) [IF NOT EXISTS]
+// and from any Materialized View "TO <sourceDB>.<target>" clause so DDL can be restored into another database.
+func stripClickHouseSourceDBFromDDL(ddl, sourceDB string) string {
+	sourceDB = strings.TrimSpace(sourceDB)
+	if ddl == "" || sourceDB == "" {
+		return ddl
+	}
+
+	pos := skipCHWSAndComments(ddl, 0)
+	w, next := readCHWord(ddl, pos)
+	if !strings.EqualFold(w, "CREATE") {
+		return ddl
+	}
+	pos = next
+
+	// Optional OR REPLACE
+	w1, n1 := readCHWord(ddl, pos)
+	if strings.EqualFold(w1, "OR") {
+		w2, n2 := readCHWord(ddl, n1)
+		if strings.EqualFold(w2, "REPLACE") {
+			pos = n2
+			w1, n1 = readCHWord(ddl, pos)
+		}
+	}
+
+	// Optional MATERIALIZED / LIVE / WINDOW
+	isMV := false
+	if strings.EqualFold(w1, "MATERIALIZED") {
+		isMV = true
+		pos = n1
+		w1, n1 = readCHWord(ddl, pos)
+	} else if strings.EqualFold(w1, "LIVE") || strings.EqualFold(w1, "WINDOW") {
+		pos = n1
+		w1, n1 = readCHWord(ddl, pos)
+	}
+
+	if !strings.EqualFold(w1, "TABLE") && !strings.EqualFold(w1, "VIEW") && !strings.EqualFold(w1, "DICTIONARY") {
+		return ddl
+	}
+	pos = n1
+
+	// Optional IF NOT EXISTS
+	wIf, nIf := readCHWord(ddl, pos)
+	if strings.EqualFold(wIf, "IF") {
+		wNot, nNot := readCHWord(ddl, nIf)
+		wExists, nExists := readCHWord(ddl, nNot)
+		if strings.EqualFold(wNot, "NOT") && strings.EqualFold(wExists, "EXISTS") {
+			pos = nExists
+		}
+	}
+
+	// Strip <sourceDB>. from object name
+	seg1, s1Start, s1End := readCHIdentSegment(ddl, pos)
+	afterSeg1 := skipCHWSAndComments(ddl, s1End)
+	if seg1 == sourceDB && afterSeg1 < len(ddl) && ddl[afterSeg1] == '.' {
+		_, s2Start, s2End := readCHIdentSegment(ddl, afterSeg1+1)
+		if s2End > s2Start {
+			ddl = ddl[:s1Start] + ddl[s2Start:]
+			pos = s1Start + (s2End - s2Start)
+		}
+	} else {
+		pos = s1End
+	}
+
+	// For MATERIALIZED VIEW, also check "TO <sourceDB>.<target>" before ENGINE / AS / (
+	if isMV {
+		scanPos := pos
+		for scanPos < len(ddl) {
+			kw, kwNext := readCHWord(ddl, scanPos)
+			if kw == "" {
+				break
+			}
+			if strings.EqualFold(kw, "AS") || strings.EqualFold(kw, "ENGINE") {
+				break
+			}
+			if strings.EqualFold(kw, "TO") {
+				tSeg1, ts1Start, ts1End := readCHIdentSegment(ddl, kwNext)
+				afterTSeg1 := skipCHWSAndComments(ddl, ts1End)
+				if tSeg1 == sourceDB && afterTSeg1 < len(ddl) && ddl[afterTSeg1] == '.' {
+					_, ts2Start, ts2End := readCHIdentSegment(ddl, afterTSeg1+1)
+					if ts2End > ts2Start {
+						ddl = ddl[:ts1Start] + ddl[ts2Start:]
+					}
+				}
+				break
+			}
+			scanPos = kwNext
+		}
+	}
+
+	return ddl
+}
+
+// isSQLiteShadowTableSuffix checks common FTS3/FTS4/FTS5/RTree shadow table suffixes
+// as a fallback when PRAGMA table_list is unavailable.
+func isSQLiteVirtualTableShadow(tableName string, virtualTables []string) bool {
+	if len(virtualTables) == 0 {
+		return false
+	}
+	lowerName := strings.ToLower(tableName)
+	shadowSuffixes := []string{
+		"_data", "_idx", "_content", "_docsize", "_config",
+		"_segments", "_segdir", "_stat",
+		"_node", "_rowid", "_parent",
+	}
+	for _, vt := range virtualTables {
+		lowerVT := strings.ToLower(vt)
+		if lowerName == lowerVT || !strings.HasPrefix(lowerName, lowerVT+"_") {
+			continue
+		}
+		for _, suf := range shadowSuffixes {
+			if lowerName == lowerVT+suf {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // backupDatabaseNativeSQL performs a full, schema-only, or data-only SQL dump using DHub's native database driver.
 // Supports MySQL, MariaDB, PostgreSQL, SQL Server (MSSQL), Oracle, SQLite, and ClickHouse.
 func (s *SchemaService) backupDatabaseNativeSQL(
@@ -716,6 +1275,16 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 	if err != nil {
 		return fmt.Errorf("failed to connect to database: %w", err)
 	}
+	return s.backupDatabaseNativeSQLWithDriver(ctx, drv, connectionID, driverType, database, filePath, opts)
+}
+
+func (s *SchemaService) backupDatabaseNativeSQLWithDriver(
+	ctx context.Context,
+	drv driver.DatabaseDriver,
+	connectionID, driverType, database, filePath string,
+	opts BackupOptions,
+) error {
+	var err error
 
 	driverLower := strings.ToLower(strings.TrimSpace(driverType))
 	targetSchema := strings.TrimSpace(opts.Schema)
@@ -757,7 +1326,53 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 
 	var tables []driver.ObjectSummary
 	var views []driver.ObjectSummary
+	var dictionaries []driver.ObjectSummary
+	var functions []driver.ObjectSummary
+
+	sqliteShadowTables := make(map[string]bool)
+	if driverLower == "sqlite" {
+		if tlRes, tlErr := drv.Execute(ctx, driver.QueryRequest{
+			ExecutionID:  "backup-sqlite-table-list",
+			ConnectionID: connectionID,
+			Database:     database,
+			Schema:       targetSchema,
+			SQL:          "PRAGMA table_list",
+		}); tlErr == nil && tlRes != nil && tlRes.Error == "" {
+			nameIdx, typeIdx := -1, -1
+			for i, col := range tlRes.Columns {
+				switch strings.ToLower(col.Name) {
+				case "name":
+					nameIdx = i
+				case "type":
+					typeIdx = i
+				}
+			}
+			if nameIdx >= 0 && typeIdx >= 0 {
+				for _, row := range tlRes.Rows {
+					if nameIdx < len(row) && typeIdx < len(row) {
+						tType := strings.ToLower(strings.TrimSpace(fmt.Sprint(row[typeIdx])))
+						tName := strings.TrimSpace(fmt.Sprint(row[nameIdx]))
+						if tType == "shadow" && tName != "" {
+							sqliteShadowTables[strings.ToLower(tName)] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
 	for _, obj := range objs {
+		if driverLower == "sqlite" {
+			lowerName := strings.ToLower(strings.TrimSpace(obj.Name))
+			if strings.HasPrefix(lowerName, "sqlite_") || obj.IsInternal || sqliteShadowTables[lowerName] {
+				continue
+			}
+		}
+		if driverLower == "clickhouse" {
+			if obj.IsInternal || strings.HasPrefix(obj.Name, ".inner.") || strings.HasPrefix(obj.Name, ".inner_id.") {
+				continue
+			}
+		}
 		switch obj.Type {
 		case "table":
 			if opts.TableSelection == "include" && len(opts.Tables) > 0 {
@@ -773,6 +1388,14 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 		case "view", "materialized_view":
 			if opts.TableSelection == "all" {
 				views = append(views, obj)
+			}
+		case "dictionary":
+			if opts.TableSelection == "all" {
+				dictionaries = append(dictionaries, obj)
+			}
+		case "function":
+			if opts.TableSelection == "all" {
+				functions = append(functions, obj)
 			}
 		}
 	}
@@ -811,6 +1434,99 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 		_ = writeStr("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n")
 	case "postgres":
 		_ = writeStr("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n")
+	case "sqlite":
+		_ = writeStr("PRAGMA foreign_keys=OFF;\nBEGIN IMMEDIATE;\n\n")
+	case "oracle":
+		_ = writeStr("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS';\n")
+		_ = writeStr("ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF9';\n")
+		_ = writeStr("ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM';\n\n")
+	}
+
+	// Pre-fetch table structures and topologically sort tables by FK dependencies (parents first)
+	// so CREATE TABLE and INSERT statements respect foreign key constraints.
+	type cachedTableStruct struct {
+		ts  *driver.TableStructure
+		err error
+	}
+	structCache := make(map[string]cachedTableStruct, len(tables))
+	var sqliteVirtualTables []string
+	for _, tbl := range tables {
+		tblSchema := tbl.Schema
+		if tblSchema == "" {
+			tblSchema = targetSchema
+		}
+		ts, sErr := drv.GetTableStructure(ctx, database, tblSchema, tbl.Name)
+		structCache[tblSchema+"."+tbl.Name] = cachedTableStruct{ts: ts, err: sErr}
+		if driverLower == "sqlite" && ts != nil && strings.Contains(strings.ToUpper(ts.DDL), "CREATE VIRTUAL TABLE") {
+			sqliteVirtualTables = append(sqliteVirtualTables, tbl.Name)
+		}
+	}
+	if driverLower == "sqlite" && len(sqliteVirtualTables) > 0 {
+		filtered := make([]driver.ObjectSummary, 0, len(tables))
+		for _, tbl := range tables {
+			if isSQLiteVirtualTableShadow(tbl.Name, sqliteVirtualTables) {
+				continue
+			}
+			filtered = append(filtered, tbl)
+		}
+		tables = filtered
+	}
+	if len(tables) > 1 {
+		tables = sortTablesByFKDependencies(tables, targetSchema, func(tbl driver.ObjectSummary) *driver.TableStructure {
+			tblSchema := tbl.Schema
+			if tblSchema == "" {
+				tblSchema = targetSchema
+			}
+			return structCache[tblSchema+"."+tbl.Name].ts
+		})
+	}
+
+	// For ClickHouse, export SQLUserDefined functions and Dictionaries before tables.
+	if driverLower == "clickhouse" && opts.Mode != "data_only" {
+		for _, fn := range functions {
+			if fnRes, fnErr := drv.Execute(ctx, driver.QueryRequest{
+				ExecutionID:  fmt.Sprintf("backup-ch-fn-%s", fn.Name),
+				ConnectionID: connectionID,
+				Database:     database,
+				Schema:       targetSchema,
+				SQL:          fmt.Sprintf("SELECT create_query FROM system.functions WHERE name = '%s'", strings.ReplaceAll(fn.Name, "'", "''")),
+			}); fnErr == nil && fnRes != nil && fnRes.Error == "" && len(fnRes.Rows) > 0 && len(fnRes.Rows[0]) > 0 {
+				fnDDL := strings.TrimSpace(fmt.Sprint(fnRes.Rows[0][0]))
+				if fnDDL != "" {
+					if !strings.HasSuffix(fnDDL, ";") {
+						fnDDL += ";"
+					}
+					_ = writeStr(fmt.Sprintf("-- Function %s\n%s\n\n", quoteIdentifier(driverLower, fn.Name), fnDDL))
+				}
+			}
+		}
+		for _, dict := range dictionaries {
+			dictSchema := dict.Schema
+			if dictSchema == "" {
+				dictSchema = targetSchema
+			}
+			if dStruct, dErr := drv.GetTableStructure(ctx, database, dictSchema, dict.Name); dErr == nil && dStruct != nil && strings.TrimSpace(dStruct.DDL) != "" {
+				ddl := stripClickHouseSourceDBFromDDL(strings.TrimSpace(dStruct.DDL), database)
+				if !strings.HasSuffix(ddl, ";") {
+					ddl += ";"
+				}
+				_ = writeStr(fmt.Sprintf("-- Dictionary %s\nDROP DICTIONARY IF EXISTS %s;\n%s\n\n",
+					quoteIdentifier(driverLower, dict.Name), quoteIdentifier(driverLower, dict.Name), ddl))
+			}
+		}
+	}
+
+	// For Oracle, open a single read-only transaction so all tables are dumped at a consistent SCN
+	// without OFFSET/FETCH paging (compatible with Oracle 11g+ and prevents duplicate/missing rows).
+	var oracleReadTx *sql.Tx
+	if driverLower == "oracle" && opts.Mode != "schema_only" {
+		if txDrv, ok := drv.(driver.TxDriver); ok {
+			if tx, txErr := txDrv.BeginTx(ctx, database); txErr == nil && tx != nil {
+				_, _ = tx.ExecContext(ctx, "SET TRANSACTION READ ONLY")
+				oracleReadTx = tx
+				defer func() { _ = oracleReadTx.Rollback() }()
+			}
+		}
 	}
 
 	totalTables := len(tables)
@@ -851,13 +1567,23 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 		}
 
 		var hasAutoIncr bool
+		var oracleIdentityAlwaysCols []string
+		var oracleIdentityByDefaultCols []string
 		// 1. Export Table Structure (DDL) if mode is "full" or "schema_only"
-		tStruct, structErr := drv.GetTableStructure(ctx, database, tblSchema, tbl.Name)
+		cached := structCache[tblSchema+"."+tbl.Name]
+		tStruct, structErr := cached.ts, cached.err
 		if tStruct != nil {
 			for _, col := range tStruct.Columns {
 				if col.IsAutoIncr {
 					hasAutoIncr = true
-					break
+				}
+				if driverLower == "oracle" {
+					switch col.DefaultKind {
+					case "IDENTITY_ALWAYS":
+						oracleIdentityAlwaysCols = append(oracleIdentityAlwaysCols, col.Name)
+					case "IDENTITY_BY_DEFAULT":
+						oracleIdentityByDefaultCols = append(oracleIdentityByDefaultCols, col.Name)
+					}
 				}
 			}
 		}
@@ -871,10 +1597,16 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 				_ = writeStr(fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE;\n", qualifiedTable))
 			case "mssql":
 				_ = writeStr(fmt.Sprintf("IF OBJECT_ID('%s', 'U') IS NOT NULL DROP TABLE %s;\n", strings.ReplaceAll(qualifiedTable, "'", "''"), qualifiedTable))
+			case "oracle":
+				escapedQualified := strings.ReplaceAll(qualifiedTable, "'", "''")
+				_ = writeStr(fmt.Sprintf("BEGIN EXECUTE IMMEDIATE 'DROP TABLE %s CASCADE CONSTRAINTS PURGE'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;\n/\n", escapedQualified))
 			}
 
 			if structErr == nil && tStruct != nil && strings.TrimSpace(tStruct.DDL) != "" {
 				ddl := strings.TrimSpace(tStruct.DDL)
+				if driverLower == "clickhouse" {
+					ddl = stripClickHouseSourceDBFromDDL(ddl, database)
+				}
 				if !strings.HasSuffix(ddl, ";") {
 					ddl += ";"
 				}
@@ -894,9 +1626,34 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 
 		// 2. Export Table Data (INSERTs) if mode is "full" or "data_only"
 		if opts.Mode != "schema_only" {
+			if driverLower == "clickhouse" && !isClickHouseDataBearingEngine(tbl.Engine) {
+				_ = writeStr(fmt.Sprintf("-- Skipping data dump for non-storage engine (%s) table %s\n\n", tbl.Engine, quotedTable))
+				goto afterTableData
+			}
 			_ = writeStr(fmt.Sprintf("-- Dumping data for table %s\n", quotedTable))
 
-			querySQL := fmt.Sprintf("SELECT * FROM %s", qualifiedTable)
+			if driverLower == "oracle" {
+				for _, colName := range oracleIdentityAlwaysCols {
+					_ = writeStr(fmt.Sprintf("ALTER TABLE %s MODIFY (%s GENERATED BY DEFAULT AS IDENTITY);\n", qualifiedTable, quoteIdentifier(driverLower, colName)))
+				}
+			}
+
+			selectExpr := "*"
+			if driverLower == "clickhouse" && tStruct != nil && len(tStruct.Columns) > 0 {
+				var selCols []string
+				for _, c := range tStruct.Columns {
+					dk := strings.ToUpper(strings.TrimSpace(c.DefaultKind))
+					if dk == "MATERIALIZED" || dk == "ALIAS" || dk == "EPHEMERAL" {
+						continue
+					}
+					selCols = append(selCols, quoteIdentifier(driverLower, c.Name))
+				}
+				if len(selCols) > 0 {
+					selectExpr = strings.Join(selCols, ", ")
+				}
+			}
+			querySQL := fmt.Sprintf("SELECT %s FROM %s", selectExpr, qualifiedTable)
+			orderByAdded := false
 			if tStruct != nil && len(tStruct.PrimaryKeys) > 0 {
 				orderCols := make([]string, 0, len(tStruct.PrimaryKeys))
 				for _, pk := range tStruct.PrimaryKeys {
@@ -907,13 +1664,163 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 				}
 				if len(orderCols) > 0 {
 					querySQL += " ORDER BY " + strings.Join(orderCols, ", ")
+					orderByAdded = true
 				}
 			}
+			if !orderByAdded && driverLower == "sqlite" {
+				isVirtual := tStruct != nil && strings.Contains(strings.ToUpper(tStruct.DDL), "CREATE VIRTUAL TABLE")
+				if !isVirtual {
+					querySQL += " ORDER BY rowid"
+					orderByAdded = true
+				}
+			}
+			if !orderByAdded && driverLower == "clickhouse" {
+				keyQuery := fmt.Sprintf(
+					"SELECT sorting_key, primary_key FROM system.tables WHERE database = '%s' AND name = '%s'",
+					strings.ReplaceAll(database, "'", "''"),
+					strings.ReplaceAll(tbl.Name, "'", "''"),
+				)
+				if kRes, kErr := drv.Execute(ctx, driver.QueryRequest{
+					ExecutionID:  fmt.Sprintf("backup-ch-key-%s", tbl.Name),
+					ConnectionID: connectionID,
+					Database:     database,
+					Schema:       tblSchema,
+					SQL:          keyQuery,
+				}); kErr == nil && kRes != nil && kRes.Error == "" && len(kRes.Rows) > 0 && len(kRes.Rows[0]) >= 2 {
+					sortKey := strings.TrimSpace(fmt.Sprint(kRes.Rows[0][0]))
+					primKey := strings.TrimSpace(fmt.Sprint(kRes.Rows[0][1]))
+					chosen := sortKey
+					if chosen == "" || chosen == "tuple()" {
+						chosen = primKey
+					}
+					if chosen != "" && chosen != "tuple()" {
+						querySQL += " ORDER BY " + chosen
+						orderByAdded = true
+					}
+				}
+			}
+
+			// Build column type lookup from TableStructure as fallback
+			structColTypes := make(map[string]string)
+			if tStruct != nil {
+				for _, c := range tStruct.Columns {
+					structColTypes[strings.ToLower(c.Name)] = c.DataType
+				}
+			}
+
+			var colHeader string
+			var colTypes []string
+			initCols := func(cols []driver.ColumnMeta) {
+				if colHeader != "" || len(cols) == 0 {
+					return
+				}
+				qCols := make([]string, len(cols))
+				colTypes = make([]string, len(cols))
+				for i, c := range cols {
+					qCols[i] = quoteIdentifier(driverLower, c.Name)
+					ct := c.DataType
+					if ct == "" {
+						ct = structColTypes[strings.ToLower(c.Name)]
+					}
+					colTypes[i] = ct
+				}
+				colHeader = strings.Join(qCols, ", ")
+			}
+
+			emitOracleRow := func(row []any) error {
+				if plsql, ok := buildOracleLargeBlobInsertPLSQL(qualifiedTable, colHeader, colTypes, row); ok {
+					return writeStr(plsql)
+				}
+				vals := make([]string, len(row))
+				for i, v := range row {
+					var ct string
+					if i < len(colTypes) {
+						ct = colTypes[i]
+					}
+					vals[i] = formatSQLValueWithColumn("oracle", v, ct)
+				}
+				return writeStr(fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);\n", qualifiedTable, colHeader, strings.Join(vals, ", ")))
+			}
+
+			// Single-pass streaming for Oracle (via read-only tx or RowStreamer) and ClickHouse (via RowStreamer)
+			streamed := false
+			if driverLower == "oracle" {
+				streamReq := driver.QueryRequest{
+					ExecutionID:  fmt.Sprintf("backup-%s-stream", tbl.Name),
+					ConnectionID: connectionID,
+					Database:     database,
+					Schema:       tblSchema,
+					SQL:          querySQL,
+				}
+				onRow := func(cols []driver.ColumnMeta, row []any) error {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					initCols(cols)
+					return emitOracleRow(row)
+				}
+				if oracleReadTx != nil {
+					if sErr := driver.StreamQueryWithDialect(ctx, oracleReadTx, streamReq, "oracle", onRow); sErr != nil {
+						return fmt.Errorf("backup query failed for table %s: %w", tbl.Name, sErr)
+					}
+					streamed = true
+				} else if streamer, ok := drv.(driver.RowStreamer); ok {
+					if sErr := streamer.StreamQuery(ctx, streamReq, onRow); sErr != nil {
+						return fmt.Errorf("backup query failed for table %s: %w", tbl.Name, sErr)
+					}
+					streamed = true
+				}
+			} else if driverLower == "clickhouse" {
+				if streamer, ok := drv.(driver.RowStreamer); ok {
+					streamReq := driver.QueryRequest{
+						ExecutionID:  fmt.Sprintf("backup-%s-stream", tbl.Name),
+						ConnectionID: connectionID,
+						Database:     database,
+						Schema:       tblSchema,
+						SQL:          querySQL,
+					}
+					var batchTuples []string
+					flushCHBatch := func() error {
+						if len(batchTuples) == 0 {
+							return nil
+						}
+						err := writeStr(fmt.Sprintf("INSERT INTO %s (%s) VALUES\n  %s;\n", qualifiedTable, colHeader, strings.Join(batchTuples, ",\n  ")))
+						batchTuples = batchTuples[:0]
+						return err
+					}
+					onRow := func(cols []driver.ColumnMeta, row []any) error {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						initCols(cols)
+						vals := make([]string, len(row))
+						for i, v := range row {
+							var ct string
+							if i < len(colTypes) {
+								ct = colTypes[i]
+							}
+							vals[i] = formatSQLValueWithColumn(driverLower, v, ct)
+						}
+						batchTuples = append(batchTuples, "("+strings.Join(vals, ", ")+")")
+						if len(batchTuples) >= 100 {
+							return flushCHBatch()
+						}
+						return nil
+					}
+					if sErr := streamer.StreamQuery(ctx, streamReq, onRow); sErr != nil {
+						return fmt.Errorf("backup query failed for table %s: %w", tbl.Name, sErr)
+					}
+					if fErr := flushCHBatch(); fErr != nil {
+						return fErr
+					}
+					streamed = true
+				}
+			}
+
 			offset := 0
 			identityInsertEnabled := false
-			var colHeader string
 
-			for {
+			for !streamed {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -936,24 +1843,28 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 					break
 				}
 
-				if colHeader == "" && len(res.Columns) > 0 {
-					qCols := make([]string, len(res.Columns))
-					for i, c := range res.Columns {
-						qCols[i] = quoteIdentifier(driverLower, c.Name)
-					}
-					colHeader = strings.Join(qCols, ", ")
-				}
+				initCols(res.Columns)
 
 				if driverLower == "mssql" && hasAutoIncr && !identityInsertEnabled {
 					_ = writeStr(fmt.Sprintf("SET IDENTITY_INSERT %s ON;\n", qualifiedTable))
 					identityInsertEnabled = true
 				}
 
-				if driverLower == "oracle" || driverLower == "mssql" {
+				if driverLower == "oracle" {
+					for _, row := range res.Rows {
+						if err := emitOracleRow(row); err != nil {
+							return err
+						}
+					}
+				} else if driverLower == "mssql" {
 					for _, row := range res.Rows {
 						vals := make([]string, len(row))
 						for i, v := range row {
-							vals[i] = formatSQLValue(driverLower, v)
+							var ct string
+							if i < len(colTypes) {
+								ct = colTypes[i]
+							}
+							vals[i] = formatSQLValueWithColumn(driverLower, v, ct)
 						}
 						if err := writeStr(fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s);\n", qualifiedTable, colHeader, strings.Join(vals, ", "))); err != nil {
 							return err
@@ -970,7 +1881,11 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 						for _, row := range res.Rows[start:end] {
 							vals := make([]string, len(row))
 							for i, v := range row {
-								vals[i] = formatSQLValue(driverLower, v)
+								var ct string
+								if i < len(colTypes) {
+									ct = colTypes[i]
+								}
+								vals[i] = formatSQLValueWithColumn(driverLower, v, ct)
 							}
 							tuples = append(tuples, "("+strings.Join(vals, ", ")+")")
 						}
@@ -999,13 +1914,37 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 				offset += len(res.Rows)
 			}
 
+			if streamed {
+				_ = bw.Flush()
+				s.emitBackupProgress(app.BackupProgressEvent{
+					ConnectionID: connectionID,
+					Database:     database,
+					Status:       "running",
+					Percent:      pct,
+					CurrentTable: tbl.Name,
+					TablesDone:   idx + 1,
+					TotalTables:  totalTables,
+					BytesWritten: bytesWritten,
+					Message:      fmt.Sprintf("Dumping table `%s` (%d/%d)...", tbl.Name, idx+1, totalTables),
+				})
+			}
+
 			if identityInsertEnabled {
 				_ = writeStr(fmt.Sprintf("SET IDENTITY_INSERT %s OFF;\n", qualifiedTable))
+			}
+			if driverLower == "oracle" {
+				for _, colName := range oracleIdentityAlwaysCols {
+					_ = writeStr(fmt.Sprintf("ALTER TABLE %s MODIFY (%s GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE));\n", qualifiedTable, quoteIdentifier(driverLower, colName)))
+				}
+				for _, colName := range oracleIdentityByDefaultCols {
+					_ = writeStr(fmt.Sprintf("ALTER TABLE %s MODIFY (%s GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE));\n", qualifiedTable, quoteIdentifier(driverLower, colName)))
+				}
 			}
 			_ = writeStr("\n")
 		}
 
-		if opts.IncludeTriggers && opts.Mode != "data_only" && tStruct != nil && len(tStruct.Triggers) > 0 {
+	afterTableData:
+		if opts.IncludeTriggers && opts.Mode != "data_only" && driverLower != "sqlite" && tStruct != nil && len(tStruct.Triggers) > 0 {
 			for _, trg := range tStruct.Triggers {
 				qTrg := quoteIdentifier(driverLower, trg.Name)
 				stmtBody := strings.TrimSpace(trg.Statement)
@@ -1016,12 +1955,33 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 				case "mysql", "mariadb":
 					_ = writeStr(fmt.Sprintf("-- Trigger %s on %s\nDELIMITER ;;\nCREATE TRIGGER %s %s %s ON %s FOR EACH ROW\n%s;;\nDELIMITER ;\n\n",
 						qTrg, quotedTable, qTrg, trg.Timing, trg.Event, qualifiedTable, strings.TrimSuffix(stmtBody, ";")))
-				case "sqlite":
-					_ = writeStr(fmt.Sprintf("-- Trigger %s on %s\nCREATE TRIGGER IF NOT EXISTS %s %s %s ON %s\n%s;\n\n",
-						qTrg, quotedTable, qTrg, trg.Timing, trg.Event, qualifiedTable, strings.TrimSuffix(stmtBody, ";")))
 				case "postgres":
 					_ = writeStr(fmt.Sprintf("-- Trigger %s on %s\nCREATE TRIGGER %s %s %s ON %s FOR EACH ROW %s;\n\n",
 						qTrg, quotedTable, qTrg, trg.Timing, trg.Event, qualifiedTable, strings.TrimSuffix(stmtBody, ";")))
+				}
+			}
+		}
+	}
+
+	// For SQLite, export indexes after all table data is loaded, then views, then triggers verbatim.
+	if driverLower == "sqlite" && opts.Mode != "data_only" {
+		if idxRes, idxErr := drv.Execute(ctx, driver.QueryRequest{
+			ExecutionID:  "backup-sqlite-indexes",
+			ConnectionID: connectionID,
+			Database:     database,
+			Schema:       targetSchema,
+			SQL:          "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name",
+		}); idxErr == nil && idxRes != nil && idxRes.Error == "" {
+			for _, row := range idxRes.Rows {
+				if len(row) >= 2 {
+					idxName := strings.TrimSpace(fmt.Sprint(row[0]))
+					idxSQL := strings.TrimSpace(fmt.Sprint(row[1]))
+					if idxSQL != "" && idxSQL != "<nil>" {
+						if !strings.HasSuffix(idxSQL, ";") {
+							idxSQL += ";"
+						}
+						_ = writeStr(fmt.Sprintf("-- Index %s\n%s\n\n", quoteIdentifier(driverLower, idxName), idxSQL))
+					}
 				}
 			}
 		}
@@ -1041,12 +2001,52 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 				}
 			} else if vStruct, vErr := drv.GetTableStructure(ctx, database, vwSchema, vw.Name); vErr == nil && vStruct != nil {
 				ddl = strings.TrimSpace(vStruct.DDL)
+				if driverLower == "clickhouse" {
+					ddl = stripClickHouseSourceDBFromDDL(ddl, database)
+				}
 			}
 			if ddl != "" {
 				if !strings.HasSuffix(ddl, ";") {
 					ddl += ";"
 				}
-				_ = writeStr(fmt.Sprintf("-- View structure for %s\n%s\n\n", quoteIdentifier(driverLower, vw.Name), ddl))
+				if driverLower == "sqlite" || driverLower == "clickhouse" {
+					_ = writeStr(fmt.Sprintf("-- View structure for %s\nDROP VIEW IF EXISTS %s;\n%s\n\n",
+						quoteIdentifier(driverLower, vw.Name), quoteIdentifier(driverLower, vw.Name), ddl))
+				} else {
+					_ = writeStr(fmt.Sprintf("-- View structure for %s\n%s\n\n", quoteIdentifier(driverLower, vw.Name), ddl))
+				}
+			}
+		}
+	}
+
+	// For SQLite, emit triggers after all tables, data, indexes, and views so triggers do not fire during INSERTs.
+	if driverLower == "sqlite" && opts.IncludeTriggers && opts.Mode != "data_only" {
+		for _, tbl := range tables {
+			tblSchema := tbl.Schema
+			if tblSchema == "" {
+				tblSchema = targetSchema
+			}
+			tStruct := structCache[tblSchema+"."+tbl.Name].ts
+			if tStruct == nil {
+				continue
+			}
+			quotedTable := quoteIdentifier(driverLower, tbl.Name)
+			for _, trg := range tStruct.Triggers {
+				qTrg := quoteIdentifier(driverLower, trg.Name)
+				def := strings.TrimSpace(trg.Definition)
+				if def != "" {
+					if !strings.HasSuffix(def, ";") {
+						def += ";"
+					}
+					_ = writeStr(fmt.Sprintf("-- Trigger %s on %s\n%s\n\n", qTrg, quotedTable, def))
+					continue
+				}
+				stmtBody := strings.TrimSpace(trg.Statement)
+				if stmtBody == "" {
+					continue
+				}
+				_ = writeStr(fmt.Sprintf("-- Trigger %s on %s\nCREATE TRIGGER IF NOT EXISTS %s %s %s ON %s\n%s;\n\n",
+					qTrg, quotedTable, qTrg, trg.Timing, trg.Event, quotedTable, strings.TrimSuffix(stmtBody, ";")))
 			}
 		}
 	}
@@ -1054,6 +2054,8 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 	switch driverLower {
 	case "mysql", "mariadb":
 		_ = writeStr("SET FOREIGN_KEY_CHECKS = 1;\n")
+	case "sqlite":
+		_ = writeStr("COMMIT;\n")
 	}
 
 	if err := bw.Flush(); err != nil {
@@ -1105,10 +2107,26 @@ func (s *SchemaService) restoreDatabaseNativeSQL(
 
 	var currentTable string
 	var stmtCount int
+	var inSQLiteTx bool
 	lastEmit := time.Now()
+
+	rollbackSQLiteTx := func() {
+		if driverLower == "sqlite" && inSQLiteTx {
+			inSQLiteTx = false
+			_, _ = drv.Execute(ctx, driver.QueryRequest{
+				ExecutionID:  fmt.Sprintf("restore-rollback-%d", stmtCount),
+				ConnectionID: connectionID,
+				Database:     database,
+				Schema:       targetSchema,
+				SQL:          "ROLLBACK",
+				Limit:        1,
+			})
+		}
+	}
 
 	err = streamSQLStatements(sqlReader, driverType, func(stmt string, bytesProcessed int64) error {
 		if ctx.Err() != nil {
+			rollbackSQLiteTx()
 			return ctx.Err()
 		}
 		trimmed := strings.TrimSpace(stmt)
@@ -1121,7 +2139,7 @@ func (s *SchemaService) restoreDatabaseNativeSQL(
 			currentTable = tbl
 		}
 
-		_, execErr := drv.Execute(ctx, driver.QueryRequest{
+		res, execErr := drv.Execute(ctx, driver.QueryRequest{
 			ExecutionID:  fmt.Sprintf("restore-%d", stmtCount),
 			ConnectionID: connectionID,
 			Database:     database,
@@ -1130,7 +2148,21 @@ func (s *SchemaService) restoreDatabaseNativeSQL(
 			Limit:        1,
 		})
 		if execErr != nil {
+			rollbackSQLiteTx()
 			return fmt.Errorf("error executing statement #%d: %w", stmtCount, execErr)
+		}
+		if res != nil && res.Error != "" {
+			rollbackSQLiteTx()
+			return fmt.Errorf("error executing statement #%d: %s", stmtCount, res.Error)
+		}
+
+		if driverLower == "sqlite" {
+			upper := strings.ToUpper(trimmed)
+			if strings.HasPrefix(upper, "BEGIN") {
+				inSQLiteTx = true
+			} else if strings.HasPrefix(upper, "COMMIT") || strings.HasPrefix(upper, "END") || strings.HasPrefix(upper, "ROLLBACK") {
+				inSQLiteTx = false
+			}
 		}
 
 		if time.Since(lastEmit) >= 120*time.Millisecond || (totalBytes > 0 && bytesProcessed >= totalBytes) {
@@ -1237,6 +2269,8 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 	}
 
 	isMySQLFamily := strings.EqualFold(driverType, "mysql") || strings.EqualFold(driverType, "mariadb")
+	hasBackslashEscape := isMySQLFamily || strings.EqualFold(driverType, "clickhouse")
+	isSQLite := strings.EqualFold(driverType, "sqlite")
 	br := bufio.NewReaderSize(r, 64*1024)
 	var buf strings.Builder
 	delimiter := ";"
@@ -1249,6 +2283,11 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 	dollarTag := ""
 	atLineStart := true
 	var bytesRead int64
+
+	sqliteSawCreate := false
+	sqliteInTrigger := false
+	sqliteBlockDepth := 0
+	prevWordChar := false
 
 	readByte := func() (byte, bool, error) {
 		b, err := br.ReadByte()
@@ -1293,6 +2332,10 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 			}
 		}
 		buf.Reset()
+		sqliteSawCreate = false
+		sqliteInTrigger = false
+		sqliteBlockDepth = 0
+		prevWordChar = false
 		return nil
 	}
 
@@ -1346,7 +2389,7 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 
 		if inSingleQuote {
 			buf.WriteByte(ch)
-			if ch == '\\' && !strings.EqualFold(driverType, "postgres") {
+			if ch == '\\' && hasBackslashEscape {
 				if nb, neof, nerr := readByte(); nerr != nil {
 					return nerr
 				} else if !neof {
@@ -1512,7 +2555,48 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 			continue
 		}
 
-		if delimiter != "" && ch == delimiter[0] {
+		if isSQLite && !prevWordChar && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_') {
+			var wordBuf strings.Builder
+			wordBuf.WriteByte(ch)
+			for {
+				p := peekBytes(1)
+				if len(p) == 0 {
+					break
+				}
+				nc := p[0]
+				if (nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || (nc >= '0' && nc <= '9') || nc == '_' {
+					_, _, _ = readByte()
+					wordBuf.WriteByte(nc)
+				} else {
+					break
+				}
+			}
+			word := wordBuf.String()
+			buf.WriteString(word)
+			switch {
+			case strings.EqualFold(word, "CREATE"):
+				if strings.TrimSpace(buf.String()) == word {
+					sqliteSawCreate = true
+				}
+			case strings.EqualFold(word, "TRIGGER"):
+				if sqliteSawCreate {
+					sqliteInTrigger = true
+				}
+			case strings.EqualFold(word, "BEGIN") || strings.EqualFold(word, "CASE"):
+				if sqliteInTrigger {
+					sqliteBlockDepth++
+				}
+			case strings.EqualFold(word, "END"):
+				if sqliteInTrigger && sqliteBlockDepth > 0 {
+					sqliteBlockDepth--
+				}
+			}
+			prevWordChar = true
+			atLineStart = false
+			continue
+		}
+
+		if delimiter != "" && ch == delimiter[0] && (!isSQLite || sqliteBlockDepth == 0) {
 			matched := true
 			if len(delimiter) > 1 {
 				p := peekBytes(len(delimiter) - 1)
@@ -1532,9 +2616,522 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 			}
 		}
 
+		prevWordChar = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
 		buf.WriteByte(ch)
 		atLineStart = (ch == '\n')
 	}
 
 	return flushStmt()
+}
+
+// ============================================================
+// RD-06: Portable Redis Backup (.rdump / .rdump.gz) & Restore
+// ============================================================
+
+type redisDumpHeader struct {
+	DHubRedisDump int    `json:"dhub_redis_dump"`
+	DB            string `json:"db"`
+	CreatedAt     string `json:"created_at"`
+}
+
+type redisKeyDump struct {
+	K    string `json:"k"`    // base64-encoded key bytes
+	PTTL int64  `json:"pttl"` // milliseconds; < 0 means no expiry
+	D    string `json:"d"`    // base64-encoded DUMP payload
+}
+
+type redisBackupClient interface {
+	Scan(ctx context.Context, cursor uint64, match string, count int64) ([]string, uint64, error)
+	DumpAndPTTL(ctx context.Context, keys []string) ([]redisKeyDump, error)
+	RestoreBatch(ctx context.Context, entries []redisKeyDump, replace bool) error
+	Close() error
+}
+
+type goRedisBackupClient struct {
+	client *goredis.Client
+}
+
+func buildRedisOptionsFromConn(conn *store.ConnectionConfig, database string) (*goredis.Options, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("redis connection config is nil")
+	}
+	host := strings.TrimSpace(conn.Host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	port := conn.Port
+	if port <= 0 {
+		port = 6379
+	}
+	opts := &goredis.Options{
+		Addr:         net.JoinHostPort(host, strconv.Itoa(port)),
+		Username:     conn.Username,
+		Password:     conn.Password,
+		DB:           redisdriver.ParseDB(database),
+		DialTimeout:  10 * time.Second,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+	}
+
+	sslModeLower := strings.ToLower(strings.TrimSpace(conn.SSLMode))
+	if sslModeLower != "" && sslModeLower != "disable" && sslModeLower != "disabled" {
+		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if conn.SSHEnabled && strings.TrimSpace(conn.Host) != "" {
+			tlsCfg.ServerName = strings.TrimSpace(conn.Host)
+		}
+		if strings.TrimSpace(conn.SSLCAPath) != "" {
+			pool := x509.NewCertPool()
+			pem, err := os.ReadFile(conn.SSLCAPath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read Redis SSL CA file %q: %w", conn.SSLCAPath, err)
+			}
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("failed to parse Redis SSL CA certificates from %q", conn.SSLCAPath)
+			}
+			tlsCfg.RootCAs = pool
+		}
+		certPath, keyPath := strings.TrimSpace(conn.SSLCertPath), strings.TrimSpace(conn.SSLKeyPath)
+		if (certPath == "") != (keyPath == "") {
+			return nil, fmt.Errorf("Redis SSL client certificate and key must both be set")
+		}
+		if certPath != "" {
+			cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load Redis SSL client certificate/key: %w", err)
+			}
+			tlsCfg.Certificates = []tls.Certificate{cert}
+		}
+		if sslModeLower == "require" || sslModeLower == "required" {
+			tlsCfg.InsecureSkipVerify = true
+		}
+		opts.TLSConfig = tlsCfg
+	}
+
+	return opts, nil
+}
+
+func newGoRedisBackupClient(conn *store.ConnectionConfig, database string) (*goRedisBackupClient, error) {
+	opts, err := buildRedisOptionsFromConn(conn, database)
+	if err != nil {
+		return nil, err
+	}
+	return &goRedisBackupClient{client: goredis.NewClient(opts)}, nil
+}
+
+func (c *goRedisBackupClient) Scan(ctx context.Context, cursor uint64, match string, count int64) ([]string, uint64, error) {
+	return c.client.Scan(ctx, cursor, match, count).Result()
+}
+
+func (c *goRedisBackupClient) DumpAndPTTL(ctx context.Context, keys []string) ([]redisKeyDump, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	pipe := c.client.Pipeline()
+	pttlCmds := make([]*goredis.DurationCmd, len(keys))
+	dumpCmds := make([]*goredis.StringCmd, len(keys))
+	for i, k := range keys {
+		pttlCmds[i] = pipe.PTTL(ctx, k)
+		dumpCmds[i] = pipe.Dump(ctx, k)
+	}
+	_, err := pipe.Exec(ctx)
+	if err != nil && err != goredis.Nil {
+		// Individual commands may fail (e.g. key expired between SCAN and DUMP); inspect per-key below.
+	}
+
+	out := make([]redisKeyDump, 0, len(keys))
+	for i, k := range keys {
+		dumpVal, dErr := dumpCmds[i].Result()
+		if dErr == goredis.Nil {
+			continue // key expired or deleted before DUMP
+		}
+		if dErr != nil {
+			return nil, fmt.Errorf("DUMP %q failed: %w", k, dErr)
+		}
+		pttlMs := int64(-1)
+		if dur, pErr := pttlCmds[i].Result(); pErr == nil {
+			if dur > 0 {
+				pttlMs = dur.Milliseconds()
+				if pttlMs <= 0 {
+					pttlMs = 1
+				}
+			}
+		}
+		out = append(out, redisKeyDump{
+			K:    base64.StdEncoding.EncodeToString([]byte(k)),
+			PTTL: pttlMs,
+			D:    base64.StdEncoding.EncodeToString([]byte(dumpVal)),
+		})
+	}
+	return out, nil
+}
+
+func (c *goRedisBackupClient) RestoreBatch(ctx context.Context, entries []redisKeyDump, replace bool) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	pipe := c.client.Pipeline()
+	cmds := make([]*goredis.StatusCmd, len(entries))
+	decodedKeys := make([]string, len(entries))
+	for i, e := range entries {
+		keyBytes, err := base64.StdEncoding.DecodeString(e.K)
+		if err != nil {
+			return fmt.Errorf("invalid base64 key in dump: %w", err)
+		}
+		dumpBytes, err := base64.StdEncoding.DecodeString(e.D)
+		if err != nil {
+			return fmt.Errorf("invalid base64 payload for key %q: %w", string(keyBytes), err)
+		}
+		decodedKeys[i] = string(keyBytes)
+		var ttl time.Duration
+		if e.PTTL > 0 {
+			ttl = time.Duration(e.PTTL) * time.Millisecond
+		}
+		if replace {
+			cmds[i] = pipe.RestoreReplace(ctx, decodedKeys[i], ttl, string(dumpBytes))
+		} else {
+			cmds[i] = pipe.Restore(ctx, decodedKeys[i], ttl, string(dumpBytes))
+		}
+	}
+	_, _ = pipe.Exec(ctx)
+	for i, cmd := range cmds {
+		if err := cmd.Err(); err != nil {
+			return fmt.Errorf("RESTORE %q failed: %w", decodedKeys[i], err)
+		}
+	}
+	return nil
+}
+
+func (c *goRedisBackupClient) Close() error {
+	if c.client != nil {
+		return c.client.Close()
+	}
+	return nil
+}
+
+func (s *SchemaService) backupRedisPortable(
+	ctx context.Context,
+	conn *store.ConnectionConfig,
+	connectionID, database, filePath string,
+	opts BackupOptions,
+) error {
+	client, err := newGoRedisBackupClient(conn, database)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return s.backupRedisPortableWithClient(ctx, client, connectionID, database, filePath, opts)
+}
+
+func (s *SchemaService) backupRedisPortableWithClient(
+	ctx context.Context,
+	client redisBackupClient,
+	connectionID, database, filePath string,
+	opts BackupOptions,
+) error {
+	selectedSet := make(map[string]bool, len(opts.Tables))
+	for _, t := range opts.Tables {
+		selectedSet[t] = true
+	}
+
+	outFile, err := os.Create(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to create backup file: %w", err)
+	}
+	defer outFile.Close()
+
+	var gzWriter *gzip.Writer
+	var destWriter io.Writer = outFile
+	if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
+		gzWriter = gzip.NewWriter(outFile)
+		destWriter = gzWriter
+	}
+
+	bw := bufio.NewWriterSize(destWriter, 64*1024)
+	var bytesWritten int64
+	writeLine := func(b []byte) error {
+		n, wErr := bw.Write(b)
+		bytesWritten += int64(n)
+		if wErr != nil {
+			return wErr
+		}
+		if err := bw.WriteByte('\n'); err != nil {
+			return err
+		}
+		bytesWritten++
+		return nil
+	}
+
+	hdrBytes, err := json.Marshal(redisDumpHeader{
+		DHubRedisDump: 1,
+		DB:            database,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return err
+	}
+	if err := writeLine(hdrBytes); err != nil {
+		return err
+	}
+
+	var cursor uint64
+	var dumpedKeys int
+	const batchSize = 200
+	var pendingKeys []string
+
+	flushKeys := func() error {
+		if len(pendingKeys) == 0 {
+			return nil
+		}
+		dumps, dErr := client.DumpAndPTTL(ctx, pendingKeys)
+		if dErr != nil {
+			return dErr
+		}
+		for _, item := range dumps {
+			lineBytes, mErr := json.Marshal(item)
+			if mErr != nil {
+				return mErr
+			}
+			if err := writeLine(lineBytes); err != nil {
+				return err
+			}
+			dumpedKeys++
+		}
+		pendingKeys = pendingKeys[:0]
+		_ = bw.Flush()
+		s.emitBackupProgress(app.BackupProgressEvent{
+			ConnectionID: connectionID,
+			Database:     database,
+			Status:       "running",
+			Percent:      50,
+			TablesDone:   dumpedKeys,
+			BytesWritten: bytesWritten,
+			Message:      fmt.Sprintf("Dumped %d Redis key(s)...", dumpedKeys),
+		})
+		return nil
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		keys, nextCursor, sErr := client.Scan(ctx, cursor, "*", 500)
+		if sErr != nil {
+			return fmt.Errorf("redis SCAN failed: %w", sErr)
+		}
+		for _, k := range keys {
+			if opts.TableSelection == "include" && len(opts.Tables) > 0 && !selectedSet[k] {
+				continue
+			}
+			if opts.TableSelection == "exclude" && len(opts.Tables) > 0 && selectedSet[k] {
+				continue
+			}
+			pendingKeys = append(pendingKeys, k)
+			if len(pendingKeys) >= batchSize {
+				if err := flushKeys(); err != nil {
+					return err
+				}
+			}
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
+	}
+
+	if err := flushKeys(); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	if gzWriter != nil {
+		return gzWriter.Close()
+	}
+	return nil
+}
+
+func (s *SchemaService) restoreRedisPortable(
+	ctx context.Context,
+	conn *store.ConnectionConfig,
+	connectionID, database, filePath string,
+	totalBytes int64,
+) error {
+	client, err := newGoRedisBackupClient(conn, database)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return s.restoreRedisPortableWithClient(ctx, client, connectionID, database, filePath, totalBytes)
+}
+
+func (s *SchemaService) restoreRedisPortableWithClient(
+	ctx context.Context,
+	client redisBackupClient,
+	connectionID, database, filePath string,
+	totalBytes int64,
+) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to open Redis dump file: %w", err)
+	}
+	defer f.Close()
+
+	var reader io.Reader = f
+	if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
+		gzReader, gzErr := gzip.NewReader(f)
+		if gzErr != nil {
+			return fmt.Errorf("failed to decompress .gz Redis dump: %w", gzErr)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+
+	const batchSize = 100
+	batch := make([]redisKeyDump, 0, batchSize)
+	var restoredCount int
+	var lineNum int
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := client.RestoreBatch(ctx, batch, true); err != nil {
+			return err
+		}
+		restoredCount += len(batch)
+		batch = batch[:0]
+		s.emitRestoreProgress(app.BackupProgressEvent{
+			ConnectionID: connectionID,
+			Database:     database,
+			Status:       "running",
+			Percent:      50,
+			TotalBytes:   totalBytes,
+			Message:      fmt.Sprintf("Restored %d Redis key(s)...", restoredCount),
+		})
+		return nil
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lineNum++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if lineNum == 1 && strings.Contains(line, `"dhub_redis_dump"`) {
+			var hdr redisDumpHeader
+			if err := json.Unmarshal([]byte(line), &hdr); err != nil || hdr.DHubRedisDump <= 0 {
+				return fmt.Errorf("invalid .rdump header on line 1")
+			}
+			continue
+		}
+		var entry redisKeyDump
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return fmt.Errorf("invalid .rdump entry on line %d: %w", lineNum, err)
+		}
+		if entry.K == "" {
+			continue
+		}
+		batch = append(batch, entry)
+		if len(batch) >= batchSize {
+			if err := flushBatch(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("error reading Redis dump file: %w", err)
+	}
+	return flushBatch()
+}
+
+func (s *SchemaService) restoreRedisScript(
+	ctx context.Context,
+	drv driver.DatabaseDriver,
+	connectionID, database, filePath string,
+	totalBytes int64,
+) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to open Redis restore file: %w", err)
+	}
+	defer f.Close()
+
+	var reader io.Reader = f
+	if strings.HasSuffix(strings.ToLower(filePath), ".gz") {
+		gzReader, gzErr := gzip.NewReader(f)
+		if gzErr != nil {
+			return fmt.Errorf("failed to decompress .gz Redis script: %w", gzErr)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+
+	const batchLines = 100
+	var cmds []string
+	var stmtOffset int
+
+	execBatch := func() error {
+		if len(cmds) == 0 {
+			return nil
+		}
+		res, eErr := drv.Execute(ctx, driver.QueryRequest{
+			ExecutionID:  fmt.Sprintf("restore-redis-%d", time.Now().UnixNano()),
+			ConnectionID: connectionID,
+			Database:     database,
+			SQL:          strings.Join(cmds, "\n"),
+		})
+		if eErr != nil {
+			return fmt.Errorf("redis restore failed: %w", eErr)
+		}
+		if res != nil {
+			for i, sr := range res.Results {
+				if sr.Error != "" {
+					return fmt.Errorf("redis restore failed at statement #%d (%s): %s", stmtOffset+i+1, sr.SQL, sr.Error)
+				}
+			}
+			if res.Error != "" {
+				return fmt.Errorf("redis restore failed: %s", res.Error)
+			}
+		}
+		stmtOffset += len(cmds)
+		cmds = cmds[:0]
+		s.emitRestoreProgress(app.BackupProgressEvent{
+			ConnectionID: connectionID,
+			Database:     database,
+			Status:       "running",
+			Percent:      50,
+			TotalBytes:   totalBytes,
+			Message:      fmt.Sprintf("Executed %d Redis command(s)...", stmtOffset),
+		})
+		return nil
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "--") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		cmds = append(cmds, line)
+		if len(cmds) >= batchLines {
+			if err := execBatch(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("failed to read Redis restore file: %w", err)
+	}
+	return execBatch()
 }

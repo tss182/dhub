@@ -2,6 +2,8 @@ import React, { useEffect, useState, Suspense, lazy } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useConnectionStore } from '../../stores/useConnectionStore';
 import { quoteSqlIdentifier } from '../../utils/sqlIdentifier';
+import { sqliteSequenceCheckSql, sqliteTruncateSql } from '../../utils/sqliteSql';
+import { quoteRedisArg } from '../../utils/redisQuote';
 import { getDriverCapabilities, getDefaultDatabase, getDefaultSchema } from '../../utils/driverCapabilities';
 import { useWorkbenchStore } from '../../stores/useWorkbenchStore';
 import { useSettingsStore } from '../../stores/useSettingsStore';
@@ -2376,7 +2378,10 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
 
     let sql = '';
     if (isRedis) {
-      sql = `DEL ${obj.name}`;
+      sql =
+        obj.comment === 'RediSearch index'
+          ? `FT.DROPINDEX ${quoteRedisArg(obj.name)}`
+          : `UNLINK ${quoteRedisArg(obj.name)}`;
     } else if (conn.driver === 'qdrant') {
       sql = `DELETE /collections/${encodeURIComponent(obj.name)}`;
     } else if (conn.driver === 'elasticsearch') {
@@ -2485,7 +2490,25 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
       const sch = schema || 'dbo';
       sql = `TRUNCATE TABLE ${qMs(sch)}.${qMs(obj.name)};`;
     } else if (conn.driver === 'sqlite') {
-      sql = `DELETE FROM "${obj.name}"; DELETE FROM sqlite_sequence WHERE name = '${obj.name}';`;
+      try {
+        const seqCheckRes = await QueryService.ExecuteQuery({
+          executionId: 'truncate-seq-check-' + Date.now(),
+          connectionId: conn.id,
+          database: db,
+          schema,
+          sql: sqliteSequenceCheckSql(db),
+          limit: 1,
+          offset: 0,
+        } as any);
+        if (seqCheckRes?.error) {
+          throw new Error(seqCheckRes.error);
+        }
+        const hasSequence = Array.isArray(seqCheckRes?.rows) && seqCheckRes.rows.length > 0;
+        sql = sqliteTruncateSql(db, obj.name, hasSequence);
+      } catch (err: any) {
+        alertError(err?.message || String(err), 'Failed to Truncate Table');
+        return;
+      }
     } else if (conn.driver === 'mongodb') {
       sql = `db.getCollection(${JSON.stringify(obj.name)}).deleteMany({});`;
     } else if (conn.driver === 'qdrant') {
@@ -2498,7 +2521,7 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
 
     try {
       const execId = 'truncate-table-' + Date.now();
-      await QueryService.ExecuteQuery({
+      const res = await QueryService.ExecuteQuery({
         executionId: execId,
         connectionId: conn.id,
         database: db,
@@ -2507,6 +2530,9 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
         limit: 10,
         offset: 0,
       } as any);
+      if (res?.error) {
+        throw new Error(res.error);
+      }
 
       // Refresh table structure / metadata
       const schemaKey = `${conn.id}:${db}:${schema}`;
@@ -2525,6 +2551,19 @@ export const DatabaseExplorer: React.FC<DatabaseExplorerProps> = ({ onCollapse }
         isQdrant || isMongo ? 'Collection Cleared' : isElasticsearch ? 'Index Cleared' : 'Table Truncated'
       );
     } catch (err: any) {
+      if (conn.driver === 'sqlite' && sql.startsWith('BEGIN;')) {
+        try {
+          await QueryService.ExecuteQuery({
+            executionId: 'truncate-rollback-' + Date.now(),
+            connectionId: conn.id,
+            database: db,
+            schema,
+            sql: 'ROLLBACK;',
+            limit: 1,
+            offset: 0,
+          } as any);
+        } catch {}
+      }
       alertError(
         err?.message || String(err),
         isQdrant || isMongo ? 'Failed to Clear Collection' : isElasticsearch ? 'Failed to Clear Index' : 'Failed to Truncate Table'
@@ -3088,7 +3127,7 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
 }
     let content = `-- Query Console for ${targetDb}\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\n`;
     if (conn?.driver === 'redis') {
-      content = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. GET key, SET key val, KEYS *)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nKEYS *\n`;
+      content = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. SCAN 0 MATCH user:* COUNT 100, GET key, HGETALL key)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nSCAN 0 MATCH * COUNT 100\n`;
     } else if (conn?.driver === 'mongodb') {
       content = `-- MongoDB Query Console for ${targetDb}\n-- Run Mongo shell syntax or SQL:\n-- e.g. db.${tableName || 'collection'}.find() or SELECT * FROM ${tableName || 'collection'}\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\n${tableName ? `db.${tableName}.find()` : `show collections`};\n`;
     } else if (conn?.driver === 'qdrant') {
@@ -6144,23 +6183,25 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                     <span>Server Info & Stats</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const connId = contextMenu.connection!.id;
-                      closeContextMenu();
-                      setRedisFlushModal({
-                        isOpen: true,
-                        connectionId: connId,
-                        database: 'db0',
-                        mode: 'FLUSHALL',
-                      });
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 group-hover:text-white transition-colors text-left cursor-pointer group font-medium"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
-                    <span>Flush All Databases (FLUSHALL)...</span>
-                  </button>
+                  {!contextMenu.connection.isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const connId = contextMenu.connection!.id;
+                        closeContextMenu();
+                        setRedisFlushModal({
+                          isOpen: true,
+                          connectionId: connId,
+                          database: 'db0',
+                          mode: 'FLUSHALL',
+                        });
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 group-hover:text-white transition-colors text-left cursor-pointer group font-medium"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
+                      <span>Flush All Databases (FLUSHALL)...</span>
+                    </button>
+                  )}
                 </>
               )}
 
@@ -6207,24 +6248,26 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                     <span>View Keys</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const connId = contextMenu.connection!.id;
-                      const dbName = contextMenu.database!;
-                      closeContextMenu();
-                      setActiveConnection(connId, dbName, dbName);
-                      setRedisAddKeyModal({
-                        isOpen: true,
-                        connectionId: connId,
-                        database: dbName,
-                      });
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-blue-600 hover:text-white text-zinc-300 transition-colors text-left cursor-pointer group font-medium"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-emerald-400 group-hover:text-white" />
-                    <span>Add New Key...</span>
-                  </button>
+                  {!contextMenu.connection.isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const connId = contextMenu.connection!.id;
+                        const dbName = contextMenu.database!;
+                        closeContextMenu();
+                        setActiveConnection(connId, dbName, dbName);
+                        setRedisAddKeyModal({
+                          isOpen: true,
+                          connectionId: connId,
+                          database: dbName,
+                        });
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-blue-600 hover:text-white text-zinc-300 transition-colors text-left cursor-pointer group font-medium"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-emerald-400 group-hover:text-white" />
+                      <span>Add New Key...</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -6244,24 +6287,26 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                     <span>Server Info & Stats</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const connId = contextMenu.connection!.id;
-                      const dbName = contextMenu.database!;
-                      closeContextMenu();
-                      setRedisFlushModal({
-                        isOpen: true,
-                        connectionId: connId,
-                        database: dbName,
-                        mode: 'FLUSHDB',
-                      });
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 group-hover:text-white transition-colors text-left cursor-pointer group font-medium"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
-                    <span>Flush Database...</span>
-                  </button>
+                  {!contextMenu.connection.isReadOnly && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const connId = contextMenu.connection!.id;
+                        const dbName = contextMenu.database!;
+                        closeContextMenu();
+                        setRedisFlushModal({
+                          isOpen: true,
+                          connectionId: connId,
+                          database: dbName,
+                          mode: 'FLUSHDB',
+                        });
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 group-hover:text-white transition-colors text-left cursor-pointer group font-medium"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
+                      <span>Flush Database...</span>
+                    </button>
+                  )}
                   <div className="my-1 border-t border-[#272932]" />
                 </>
               )}
@@ -7019,24 +7064,28 @@ function withConnTimeout<T>(promise: Promise<T>, ms = 12000, msg = 'Connection t
                     <span>Copy Key Name</span>
                   </button>
 
-                  <div className="my-1 border-t border-[#272932]" />
+                  {!contextMenu.connection.isReadOnly && (
+                    <>
+                      <div className="my-1 border-t border-[#272932]" />
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeContextMenu();
-                      handleDeleteTable(
-                        contextMenu.connection!,
-                        contextMenu.database || 'db0',
-                        contextMenu.schema || contextMenu.database || 'db0',
-                        contextMenu.table!
-                      );
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 transition-colors text-left cursor-pointer group"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
-                    <span>Delete Key...</span>
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeContextMenu();
+                          handleDeleteTable(
+                            contextMenu.connection!,
+                            contextMenu.database || 'db0',
+                            contextMenu.schema || contextMenu.database || 'db0',
+                            contextMenu.table!
+                          );
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-rose-600 hover:text-white text-rose-400 transition-colors text-left cursor-pointer group"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-rose-400 group-hover:text-white" />
+                        <span>Delete Key...</span>
+                      </button>
+                    </>
+                  )}
                 </>
               ) : (
                 <>

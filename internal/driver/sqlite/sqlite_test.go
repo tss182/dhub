@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"dhub/internal/driver"
 )
@@ -486,5 +487,115 @@ func TestGetTableStructure_AutoIncrementAndGeneratedColumns(t *testing.T) {
 	}
 	if !auto.Columns[0].IsAutoIncr {
 		t.Fatalf("expected quoted INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT to be marked IsAutoIncr")
+	}
+}
+
+func TestMetadataDuringOpenTx(t *testing.T) {
+	drv := newTestDriver(t)
+	ctx := context.Background()
+
+	if _, err := drv.Execute(ctx, driver.QueryRequest{SQL: `CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);`}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	tx, err := drv.BeginTx(ctx, "main")
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	metaCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+
+	objs, err := drv.ListObjects(metaCtx, "main", "main")
+	if err != nil {
+		t.Fatalf("ListObjects during open tx: %v", err)
+	}
+	if len(objs) != 1 || objs[0].Name != "items" {
+		t.Fatalf("unexpected objects: %+v", objs)
+	}
+
+	st, err := drv.GetTableStructure(metaCtx, "main", "main", "items")
+	if err != nil {
+		t.Fatalf("GetTableStructure during open tx: %v", err)
+	}
+	if len(st.Columns) != 2 {
+		t.Fatalf("expected 2 columns, got %d", len(st.Columns))
+	}
+
+	if dbs, err := drv.ListDatabases(metaCtx); err != nil || len(dbs) == 0 {
+		t.Fatalf("ListDatabases during open tx: dbs=%v err=%v", dbs, err)
+	}
+	if info, err := drv.ServerInfo(metaCtx); err != nil || info == nil || info.Flavor != "sqlite" {
+		t.Fatalf("ServerInfo during open tx: info=%+v err=%v", info, err)
+	}
+}
+
+func TestMetadataSeesCommittedOnly(t *testing.T) {
+	drv := newTestDriver(t)
+	ctx := context.Background()
+
+	if _, err := drv.Execute(ctx, driver.QueryRequest{SQL: `CREATE TABLE base (id INTEGER PRIMARY KEY);`}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	tx, err := drv.BeginTx(ctx, "main")
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE z (a INTEGER);`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx create table: %v", err)
+	}
+
+	hasObject := func(objs []driver.ObjectSummary, name string) bool {
+		for _, o := range objs {
+			if o.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	beforeCommit, err := drv.ListObjects(ctx, "main", "main")
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ListObjects before commit: %v", err)
+	}
+	if hasObject(beforeCommit, "z") {
+		_ = tx.Rollback()
+		t.Fatalf("metadata pool should not see uncommitted table z: %+v", beforeCommit)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	afterCommit, err := drv.ListObjects(ctx, "main", "main")
+	if err != nil {
+		t.Fatalf("ListObjects after commit: %v", err)
+	}
+	if !hasObject(afterCommit, "z") {
+		t.Fatalf("metadata pool should see committed table z: %+v", afterCommit)
+	}
+}
+
+func TestNonMainMetadataBusyDuringOpenTx(t *testing.T) {
+	drv := newTestDriver(t)
+	ctx := context.Background()
+
+	if _, err := drv.Execute(ctx, driver.QueryRequest{SQL: `CREATE TABLE base (id INTEGER PRIMARY KEY);`}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	tx, err := drv.BeginTx(ctx, "main")
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = drv.ListObjects(ctx, "temp", "temp")
+	if err == nil || !strings.Contains(err.Error(), "connection busy: a transaction is open in another tab") {
+		t.Fatalf("expected busy error for non-main schema during open tx, got: %v", err)
 	}
 }

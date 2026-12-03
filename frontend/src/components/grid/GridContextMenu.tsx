@@ -568,7 +568,7 @@ export const GridContextMenu: React.FC<GridContextMenuProps> = ({
                 </button>
               )}
 
-              {isRedis && (
+              {!isReadOnly && isRedis && columns.some((c) => c.name.toLowerCase() === 'key') && (
                 <button
                   type="button"
                   onClick={() => {

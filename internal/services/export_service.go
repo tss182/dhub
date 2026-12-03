@@ -1050,46 +1050,20 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 			}
 		}
 		if isPgDrv && (req.OnConflict == "do_nothing" || req.OverridingSystemValue) {
-			stmts, pErr := drv.GenerateDMLPreview(req.Database, req.Schema, req.Table, batch)
-			if pErr != nil {
-				e.emitProgress(opID, "import", "error", totalImported, pErr.Error())
-				return fmt.Errorf("failed to build PostgreSQL import statements: %w", pErr)
+			affected, iErr := pgDrv.InsertRows(ctx, req.Database, req.Schema, req.Table, batch, postgres.InsertOptions{
+				OnConflictDoNothing:   req.OnConflict == "do_nothing",
+				OverridingSystemValue: req.OverridingSystemValue,
+			})
+			if affected > 0 {
+				totalImported += affected
 			}
-			if len(stmts) > 0 {
-				var sb strings.Builder
-				for _, st := range stmts {
-					clean := strings.TrimSuffix(strings.TrimSpace(st), ";")
-					if req.OverridingSystemValue {
-						clean = strings.Replace(clean, ") VALUES (", ") OVERRIDING SYSTEM VALUE VALUES (", 1)
-					}
-					if req.OnConflict == "do_nothing" {
-						clean += " ON CONFLICT DO NOTHING"
-					}
-					sb.WriteString(clean)
-					sb.WriteString(";\n")
-				}
-				execRes, eErr := drv.Execute(ctx, driver.QueryRequest{
-					ExecutionID:  fmt.Sprintf("import-pg-%d", time.Now().UnixNano()),
-					ConnectionID: req.ConnectionID,
-					Database:     req.Database,
-					Schema:       req.Schema,
-					SQL:          sb.String(),
-				})
-				if eErr != nil {
-					e.emitProgress(opID, "import", "error", totalImported, eErr.Error())
-					return fmt.Errorf("failed to apply PostgreSQL import batch: %w", eErr)
-				}
-				if execRes != nil && execRes.Error != "" {
-					e.emitProgress(opID, "import", "error", totalImported, execRes.Error)
-					return fmt.Errorf("failed to apply PostgreSQL import batch: %s", execRes.Error)
-				}
-				if execRes != nil {
-					totalImported += execRes.RowsAffected
-				}
-				batch = batch[:0]
-				e.emitProgress(opID, "import", "running", totalImported, fmt.Sprintf("Imported %d rows...", totalImported))
-				return nil
+			if iErr != nil {
+				e.emitProgress(opID, "import", "error", totalImported, iErr.Error())
+				return fmt.Errorf("failed to apply PostgreSQL import batch: %w", iErr)
 			}
+			batch = batch[:0]
+			e.emitProgress(opID, "import", "running", totalImported, fmt.Sprintf("Imported %d rows...", totalImported))
+			return nil
 		}
 		affected, err := drv.ApplyChanges(ctx, req.Database, req.Schema, req.Table, batch)
 		if affected > 0 {

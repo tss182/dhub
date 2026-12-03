@@ -2,8 +2,10 @@ package manager
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"dhub/internal/store"
@@ -221,5 +223,56 @@ func TestSessionManager_UnsupportedDriver(t *testing.T) {
 	err := mgr.TestConnection(context.Background(), cfg)
 	if err == nil {
 		t.Fatal("expected error for unsupported driver, got nil")
+	}
+}
+
+func TestMSSQLDSN_DefaultSSLKeepsLoginEncrypted(t *testing.T) {
+	for _, sslMode := range []string{"", "disable"} {
+		cfg := store.ConnectionConfig{
+			Driver:       "mssql",
+			Host:         "127.0.0.1",
+			Port:         1433,
+			Username:     "sa",
+			Password:     "secret",
+			DatabaseName: "master",
+			SSLMode:      sslMode,
+		}
+		dsn := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+		if !strings.Contains(dsn, "encrypt=false") {
+			t.Errorf("SSLMode=%q: expected DSN %q to contain encrypt=false", sslMode, dsn)
+		}
+		if strings.Contains(dsn, "encrypt=disable") {
+			t.Errorf("SSLMode=%q: expected DSN %q not to contain encrypt=disable", sslMode, dsn)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatalf("SSLMode=%q: url.Parse(%q) failed: %v", sslMode, dsn, err)
+		}
+		if u.Query().Has("trustservercertificate") {
+			t.Errorf("SSLMode=%q: expected trustservercertificate not to be set in DSN %q", sslMode, dsn)
+		}
+	}
+}
+
+func TestMSSQLDSN_Strict(t *testing.T) {
+	cfg := store.ConnectionConfig{
+		Driver:       "mssql",
+		Host:         "127.0.0.1",
+		Port:         1433,
+		Username:     "sa",
+		Password:     "secret",
+		DatabaseName: "master",
+		SSLMode:      "strict",
+	}
+	dsn := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
+	}
+	if got := u.Query().Get("encrypt"); got != "strict" {
+		t.Errorf("encrypt = %q, want %q", got, "strict")
+	}
+	if got := u.Query().Get("trustservercertificate"); got != "false" {
+		t.Errorf("trustservercertificate = %q, want %q", got, "false")
 	}
 }

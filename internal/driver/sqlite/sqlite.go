@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	sqldriver "database/sql/driver"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"dhub/internal/driver"
 	"modernc.org/sqlite"
@@ -19,6 +21,7 @@ import (
 
 type SQLiteDriver struct {
 	db       *sql.DB
+	metaDB   *sql.DB
 	filePath string
 }
 
@@ -85,6 +88,34 @@ func buildFileURI(path string, params url.Values) (string, error) {
 	return u.String(), nil
 }
 
+func openReadOnlySQLiteDB(cleanPath string, isMemory bool) (*sql.DB, error) {
+	params := url.Values{}
+	if !isMemory && !strings.Contains(cleanPath, "mode=") {
+		params.Set("mode", "ro")
+	}
+	params.Add("_pragma", "query_only(ON)")
+	params.Add("_pragma", "busy_timeout(10000)")
+	var dsn string
+	if isMemory {
+		sep := "?"
+		if strings.Contains(cleanPath, "?") {
+			sep = "&"
+		}
+		dsn = cleanPath + sep + params.Encode()
+	} else {
+		var err error
+		dsn, err = buildFileURI(cleanPath, params)
+		if err != nil {
+			return nil, err
+		}
+	}
+	d := &sqlite.Driver{}
+	d.RegisterConnectionHook(func(c sqlite.ExecQuerierContext, _ string) error {
+		return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(readOnlyAuthorizer)
+	})
+	return sql.OpenDB(sqliteConnector{d: d, dsn: dsn}), nil
+}
+
 func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, error) {
 	cleanPath := strings.TrimSpace(filePath)
 	if cleanPath == "" {
@@ -105,30 +136,10 @@ func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, 
 	var db *sql.DB
 	var err error
 	if readOnly {
-		params := url.Values{}
-		if !isMemory && !strings.Contains(cleanPath, "mode=") {
-			params.Set("mode", "ro")
+		db, err = openReadOnlySQLiteDB(cleanPath, isMemory)
+		if err != nil {
+			return nil, err
 		}
-		params.Add("_pragma", "query_only(ON)")
-		params.Add("_pragma", "busy_timeout(10000)")
-		var dsn string
-		if isMemory {
-			sep := "?"
-			if strings.Contains(cleanPath, "?") {
-				sep = "&"
-			}
-			dsn = cleanPath + sep + params.Encode()
-		} else {
-			dsn, err = buildFileURI(cleanPath, params)
-			if err != nil {
-				return nil, err
-			}
-		}
-		d := &sqlite.Driver{}
-		d.RegisterConnectionHook(func(c sqlite.ExecQuerierContext, _ string) error {
-			return c.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(readOnlyAuthorizer)
-		})
-		db = sql.OpenDB(sqliteConnector{d: d, dsn: dsn})
 	} else {
 		dsn := cleanPath
 		if !isMemory {
@@ -147,7 +158,20 @@ func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, 
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
-	return &SQLiteDriver{db: db, filePath: cleanPath}, nil
+
+	var metaDB *sql.DB
+	if !isMemory {
+		metaDB, err = openReadOnlySQLiteDB(cleanPath, false)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		metaDB.SetMaxOpenConns(2)
+		metaDB.SetMaxIdleConns(2)
+		metaDB.SetConnMaxLifetime(0)
+	}
+
+	return &SQLiteDriver{db: db, metaDB: metaDB, filePath: cleanPath}, nil
 }
 
 func (s *SQLiteDriver) Ping(ctx context.Context) error {
@@ -158,10 +182,16 @@ func (s *SQLiteDriver) Ping(ctx context.Context) error {
 }
 
 func (s *SQLiteDriver) Close() error {
-	if s.db != nil {
-		return s.db.Close()
+	var err error
+	if s.metaDB != nil {
+		err = s.metaDB.Close()
 	}
-	return nil
+	if s.db != nil {
+		if dbErr := s.db.Close(); dbErr != nil && err == nil {
+			err = dbErr
+		}
+	}
+	return err
 }
 
 func resolveSQLiteDB(database, schema string) string {
@@ -178,8 +208,45 @@ func quoteSQLiteIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+const sqliteBusyTimeout = 2 * time.Second
+
+func isMainSQLiteDB(targetDB string) bool {
+	return targetDB == "" || strings.EqualFold(targetDB, "main")
+}
+
+func (s *SQLiteDriver) metadataDB(targetDB string) (*sql.DB, bool) {
+	if isMainSQLiteDB(targetDB) && s.metaDB != nil {
+		return s.metaDB, false
+	}
+	return s.db, !isMainSQLiteDB(targetDB)
+}
+
+func withMainDBTimeout(ctx context.Context, useShortTimeout bool) (context.Context, context.CancelFunc) {
+	if !useShortTimeout {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= sqliteBusyTimeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, sqliteBusyTimeout)
+}
+
+func mapSQLiteBusyError(parentCtx context.Context, err error, usedMainPool bool) error {
+	if err == nil {
+		return nil
+	}
+	if usedMainPool && parentCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("connection busy: a transaction is open in another tab")
+	}
+	return err
+}
+
 func (s *SQLiteDriver) ListDatabases(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA database_list`)
+	qdb := s.metaDB
+	if qdb == nil {
+		qdb = s.db
+	}
+	rows, err := qdb.QueryContext(ctx, `PRAGMA database_list`)
 	if err != nil {
 		return []string{"main"}, nil
 	}
@@ -205,10 +272,14 @@ func (s *SQLiteDriver) ListSchemas(ctx context.Context, database string) ([]stri
 
 func (s *SQLiteDriver) ListObjects(ctx context.Context, database, schema string) ([]driver.ObjectSummary, error) {
 	targetDB := resolveSQLiteDB(database, schema)
+	qdb, useShortTimeout := s.metadataDB(targetDB)
+	queryCtx, cancel := withMainDBTimeout(ctx, useShortTimeout)
+	defer cancel()
+
 	query := fmt.Sprintf(`SELECT name, type FROM %s.sqlite_master WHERE type IN ('table', 'view', 'trigger') AND name NOT LIKE 'sqlite_%%' ORDER BY name`, quoteSQLiteIdent(targetDB))
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := qdb.QueryContext(queryCtx, query)
 	if err != nil {
-		return nil, err
+		return nil, mapSQLiteBusyError(ctx, err, useShortTimeout)
 	}
 	defer rows.Close()
 
@@ -230,6 +301,10 @@ func (s *SQLiteDriver) ListObjects(ctx context.Context, database, schema string)
 
 func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, table string) (*driver.TableStructure, error) {
 	targetDB := resolveSQLiteDB(database, schema)
+	qdb, useShortTimeout := s.metadataDB(targetDB)
+	queryCtx, cancel := withMainDBTimeout(ctx, useShortTimeout)
+	defer cancel()
+
 	quotedDB := quoteSQLiteIdent(targetDB)
 	structure := &driver.TableStructure{
 		Schema:      targetDB,
@@ -243,9 +318,9 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 	quotedTable := quoteLiteral(table)
 
 	// 1. Get Columns via PRAGMA table_xinfo (supports generated columns; hidden=2 virtual, hidden=3 stored)
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA %s.table_xinfo(%s)", quotedDB, quotedTable))
+	rows, err := qdb.QueryContext(queryCtx, fmt.Sprintf("PRAGMA %s.table_xinfo(%s)", quotedDB, quotedTable))
 	if err != nil {
-		return nil, err
+		return nil, mapSQLiteBusyError(ctx, err, useShortTimeout)
 	}
 	defer rows.Close()
 
@@ -287,7 +362,7 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 	}
 
 	// 2. Get Foreign Keys via PRAGMA foreign_key_list
-	fkRows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA %s.foreign_key_list(%s)", quotedDB, quotedTable))
+	fkRows, err := qdb.QueryContext(queryCtx, fmt.Sprintf("PRAGMA %s.foreign_key_list(%s)", quotedDB, quotedTable))
 	if err == nil {
 		defer fkRows.Close()
 		for fkRows.Next() {
@@ -308,7 +383,7 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 	}
 
 	// 2c. Get Indexes via PRAGMA index_list + index_info
-	idxRows, idxErr := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA %s.index_list(%s)", quotedDB, quotedTable))
+	idxRows, idxErr := qdb.QueryContext(queryCtx, fmt.Sprintf("PRAGMA %s.index_list(%s)", quotedDB, quotedTable))
 	if idxErr == nil {
 		type rawIdx struct {
 			name   string
@@ -327,7 +402,7 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 
 		for _, ri := range rawIdxs {
 			cols := []string{}
-			if infoRows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA %s.index_info(%s)", quotedDB, quoteLiteral(ri.name))); err == nil {
+			if infoRows, err := qdb.QueryContext(queryCtx, fmt.Sprintf("PRAGMA %s.index_info(%s)", quotedDB, quoteLiteral(ri.name))); err == nil {
 				for infoRows.Next() {
 					var seqno, cid int
 					var colName *string
@@ -349,7 +424,7 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 	}
 
 	// 2d. Get Triggers from sqlite_master
-	if trgRows, trgErr := s.db.QueryContext(ctx, fmt.Sprintf("SELECT name, COALESCE(sql, '') FROM %s.sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name", quotedDB), table); trgErr == nil {
+	if trgRows, trgErr := qdb.QueryContext(queryCtx, fmt.Sprintf("SELECT name, COALESCE(sql, '') FROM %s.sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name", quotedDB), table); trgErr == nil {
 		defer trgRows.Close()
 		for trgRows.Next() {
 			var tName, tSQL string
@@ -368,7 +443,7 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 
 	// 3. Get DDL (tables and views)
 	var ddl string
-	_ = s.db.QueryRowContext(ctx, fmt.Sprintf("SELECT sql FROM %s.sqlite_master WHERE type IN ('table', 'view') AND name=?", quotedDB), table).Scan(&ddl)
+	_ = qdb.QueryRowContext(queryCtx, fmt.Sprintf("SELECT sql FROM %s.sqlite_master WHERE type IN ('table', 'view') AND name=?", quotedDB), table).Scan(&ddl)
 	structure.DDL = ddl
 	structure.CheckConstraints = extractSQLiteCheckConstraints(ddl)
 
@@ -641,8 +716,17 @@ var (
 
 func (s *SQLiteDriver) ServerInfo(ctx context.Context) (*driver.ServerInfo, error) {
 	var ver string
-	if err := s.db.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&ver); err != nil {
-		return nil, err
+	var err error
+	if s.metaDB != nil {
+		err = s.metaDB.QueryRowContext(ctx, "SELECT sqlite_version()").Scan(&ver)
+	}
+	if s.metaDB == nil || err != nil {
+		queryCtx, cancel := withMainDBTimeout(ctx, s.metaDB != nil)
+		defer cancel()
+		err = s.db.QueryRowContext(queryCtx, "SELECT sqlite_version()").Scan(&ver)
+		if err != nil {
+			return nil, mapSQLiteBusyError(ctx, err, s.metaDB != nil)
+		}
 	}
 	maj, min, pat := driver.ParseVersionTriplet(ver)
 	return &driver.ServerInfo{

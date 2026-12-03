@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"dhub/internal/driver"
+	"dhub/internal/driver/sqlfmt"
 )
 
 type ColumnDiff struct {
@@ -43,7 +44,7 @@ type SchemaDiffResult struct {
 func qualifyDiffTable(driverType, schema, table string) string {
 	qTable := quoteIdentifier(driverType, table)
 	d := strings.ToLower(strings.TrimSpace(driverType))
-	if (d == "postgres" || d == "mssql" || d == "sqlserver" || d == "oracle") && schema != "" && schema != "main" {
+	if (d == "postgres" || d == "mssql" || d == "sqlserver" || d == "oracle" || d == "mysql" || d == "mariadb") && schema != "" && schema != "main" {
 		return quoteIdentifier(driverType, schema) + "." + qTable
 	}
 	return qTable
@@ -81,10 +82,19 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 		return nil, fmt.Errorf("target connection failed: %w", err)
 	}
 
+	srcDriverType := ""
+	if srcConn, cErr := s.store.GetConnection(ctx, srcConnID); cErr == nil && srcConn != nil {
+		srcDriverType = strings.ToLower(strings.TrimSpace(srcConn.Driver))
+	}
 	dstDriverType := ""
 	if dstConn, cErr := s.store.GetConnection(ctx, dstConnID); cErr == nil && dstConn != nil {
-		dstDriverType = dstConn.Driver
+		dstDriverType = strings.ToLower(strings.TrimSpace(dstConn.Driver))
 	}
+	effectiveDstSchema := dstSchema
+	if (dstDriverType == "mysql" || dstDriverType == "mariadb") && effectiveDstSchema == "" {
+		effectiveDstSchema = dstDB
+	}
+	crossEngineMySQL := (srcDriverType == "mysql" && dstDriverType == "mariadb") || (srcDriverType == "mariadb" && dstDriverType == "mysql")
 
 	var srcObjs, dstObjs []driver.ObjectSummary
 	var srcErr, dstErr error
@@ -149,7 +159,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 		_, inDst := dstTables[name]
 
 		if !inSrc && inDst {
-			qTable := qualifyDiffTable(dstDriverType, dstSchema, name)
+			qTable := qualifyDiffTable(dstDriverType, effectiveDstSchema, name)
 			mig := fmt.Sprintf("-- Table %s exists only in target (review before dropping):\n-- DROP TABLE %s;", name, qTable)
 			if dstDriverType == "qdrant" {
 				mig = fmt.Sprintf("-- Collection %s exists only in target (review before deleting):\n-- DELETE /collections/%s", name, url.PathEscape(name))
@@ -182,20 +192,28 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 
 			if existsInSrc && !existsInDst {
 				mig := fmt.Sprintf("-- Create missing table %s in target", tblName)
-				if st, sErr := srcDrv.GetTableStructure(ctx, srcDB, srcSchema, tblName); sErr == nil && st.DDL != "" {
-					if dstDriverType == "qdrant" {
-						mig = buildQdrantCollectionMigration(tblName, st.DDL)
-					} else if dstDriverType == "elasticsearch" || dstDriverType == "es" {
-						mig = buildElasticsearchIndexMigration(tblName, st.DDL)
-					} else if dstDriverType == "mongodb" || dstDriverType == "mongo" {
-						mig = strings.TrimSpace(st.DDL)
-					} else {
-						mig = strings.TrimSpace(st.DDL)
-						if dstDriverType == "postgres" {
-							mig = rewritePostgresSchemaPrefix(mig, srcSchema, dstSchema, tblName)
+				if st, sErr := srcDrv.GetTableStructure(ctx, srcDB, srcSchema, tblName); sErr == nil {
+					if dstDriverType == "elasticsearch" || dstDriverType == "es" {
+						if (srcDriverType == "elasticsearch" || srcDriverType == "es") && strings.HasPrefix(strings.TrimSpace(st.DDL), "{") {
+							mig = buildElasticsearchIndexMigration(tblName, st.DDL)
+						} else if len(st.Columns) > 0 {
+							mig = buildElasticsearchIndexMigrationFromColumns(tblName, st.Columns)
+						} else if st.DDL != "" {
+							mig = buildElasticsearchIndexMigration(tblName, st.DDL)
 						}
-						if !strings.HasSuffix(mig, ";") {
-							mig += ";"
+					} else if st.DDL != "" {
+						if dstDriverType == "qdrant" {
+							mig = buildQdrantCollectionMigration(tblName, st.DDL)
+						} else if dstDriverType == "mongodb" || dstDriverType == "mongo" {
+							mig = strings.TrimSpace(st.DDL)
+						} else {
+							mig = strings.TrimSpace(st.DDL)
+							if dstDriverType == "postgres" {
+								mig = rewritePostgresSchemaPrefix(mig, srcSchema, dstSchema, tblName)
+							}
+							if !strings.HasSuffix(mig, ";") {
+								mig += ";"
+							}
 						}
 					}
 				}
@@ -241,7 +259,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 
 			var colDiffs []ColumnDiff
 			var alterStmts []string
-			qTable := qualifyDiffTable(dstDriverType, dstSchema, tblName)
+			qTable := qualifyDiffTable(dstDriverType, effectiveDstSchema, tblName)
 
 			if dstDriverType == "qdrant" {
 				// Qdrant payloads are schemaless; compare vector columns and payload indexes symmetrically.
@@ -297,7 +315,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 							SourceType: sc.DataType,
 							Detail:     fmt.Sprintf("Missing mapping field in target (%s)", sc.DataType),
 						})
-						addedProps[sc.Name] = buildESFieldMappingFromDataType(sc.DataType)
+						setNestedESProperty(addedProps, sc.Name, buildESFieldMappingFromColumn(sc))
 					} else if !strings.EqualFold(sc.DataType, dc.DataType) {
 						colDiffs = append(colDiffs, ColumnDiff{
 							ColumnName: sc.Name,
@@ -370,35 +388,31 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 						})
 						if dstDriverType == "clickhouse" {
 							alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType))
+						} else if dstDriverType == "mysql" || dstDriverType == "mariadb" {
+							alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", qTable, buildMySQLColumnDefinitionWithOpts(dstDriverType, sc, srcStruct.Collation, crossEngineMySQL)))
+						} else if dstDriverType == "mssql" || dstDriverType == "sqlserver" {
+							alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD %s;", qTable, formatColumnDef(dstDriverType, sc)))
+						} else if dstDriverType == "oracle" {
+							prefix := ""
+							if !sc.IsNullable && strings.TrimSpace(sc.DefaultValue) == "" {
+								prefix = "-- Warning: Adding NOT NULL column without DEFAULT fails (ORA-01758) if table is non-empty\n"
+							}
+							alterStmts = append(alterStmts, fmt.Sprintf("%sALTER TABLE %s ADD (%s);", prefix, qTable, formatColumnDef(dstDriverType, sc)))
 						} else {
-							nullStr := "NULL"
-							if !sc.IsNullable {
-								nullStr = "NOT NULL"
-							}
-							defClause := ""
-							if dstDriverType == "mysql" || dstDriverType == "mariadb" {
-								alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", qTable, buildMySQLColumnDefinition(dstDriverType, sc)))
-							} else {
-								if dstDriverType == "postgres" {
-									if defVal := normalizePGDefault(sc); defVal != "" {
-										defClause = " DEFAULT " + defVal
-									}
-								}
-								if dstDriverType == "mssql" || dstDriverType == "sqlserver" {
-									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD %s %s %s%s;", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, nullStr, defClause))
-								} else if dstDriverType == "oracle" {
-									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD (%s %s%s %s);", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, defClause, nullStr))
-								} else {
-									alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s %s%s;", qTable, quoteIdentifier(dstDriverType, sc.Name), sc.DataType, nullStr, defClause))
-								}
-							}
+							alterStmts = append(alterStmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s;", qTable, formatColumnDef(dstDriverType, sc)))
 						}
-					} else if columnsDiffer(dstDriverType, sc, dc) {
+					} else if columnsDifferWithOpts(dstDriverType, sc, dc, srcStruct.Collation, dstStruct.Collation, crossEngineMySQL) {
 						detail := fmt.Sprintf("Type: %s -> %s, Nullable: %v -> %v", dc.DataType, sc.DataType, dc.IsNullable, sc.IsNullable)
 						if dstDriverType == "postgres" && normalizePGDefault(sc) != normalizePGDefault(dc) {
 							detail += fmt.Sprintf(", Default: %q -> %q", normalizePGDefault(dc), normalizePGDefault(sc))
-						} else if (dstDriverType == "mysql" || dstDriverType == "mariadb") && buildMySQLColumnDefinition(dstDriverType, sc) != buildMySQLColumnDefinition(dstDriverType, dc) {
-							detail = fmt.Sprintf("%s -> %s", buildMySQLColumnDefinition(dstDriverType, dc), buildMySQLColumnDefinition(dstDriverType, sc))
+						} else if dstDriverType == "oracle" && strings.TrimSpace(sc.DefaultValue) != strings.TrimSpace(dc.DefaultValue) {
+							detail += fmt.Sprintf(", Default: %q -> %q", strings.TrimSpace(dc.DefaultValue), strings.TrimSpace(sc.DefaultValue))
+						} else if dstDriverType == "mysql" || dstDriverType == "mariadb" {
+							srcDef := buildMySQLColumnDefinitionWithOpts(dstDriverType, sc, srcStruct.Collation, crossEngineMySQL)
+							dstDef := buildMySQLColumnDefinitionWithOpts(dstDriverType, dc, dstStruct.Collation, crossEngineMySQL)
+							if srcDef != dstDef {
+								detail = fmt.Sprintf("%s -> %s", dstDef, srcDef)
+							}
 						}
 						colDiffs = append(colDiffs, ColumnDiff{
 							ColumnName: sc.Name,
@@ -407,7 +421,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 							TargetType: dc.DataType,
 							Detail:     detail,
 						})
-						alterStmts = append(alterStmts, buildModifyColumnSQL(dstDriverType, qTable, sc, dc))
+						alterStmts = append(alterStmts, buildModifyColumnSQLWithOpts(dstDriverType, qTable, sc, dc, srcStruct.Collation, crossEngineMySQL))
 					}
 				}
 
@@ -447,21 +461,6 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 						SourceType: sColsStr,
 						Detail:     fmt.Sprintf("Missing index in target (%s)", sColsStr),
 					})
-					qIdxCols := make([]string, len(sIdx.Columns))
-					for k, col := range sIdx.Columns {
-						part := quoteIdentifier(dstDriverType, col)
-						if (dstDriverType == "mysql" || dstDriverType == "mariadb") && k < len(sIdx.SubParts) && sIdx.SubParts[k] > 0 {
-							part = fmt.Sprintf("%s(%d)", part, sIdx.SubParts[k])
-						}
-						if (dstDriverType == "mysql" || dstDriverType == "mariadb") && k < len(sIdx.Descending) && sIdx.Descending[k] {
-							part += " DESC"
-						}
-						qIdxCols[k] = part
-					}
-					uniqueKw := ""
-					if sIdx.IsUnique {
-						uniqueKw = "UNIQUE "
-					}
 					if dstDriverType == "qdrant" && len(sIdx.Columns) > 0 {
 						fieldName := sIdx.Columns[0]
 						fieldType := sIdx.Type
@@ -492,10 +491,20 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 							def += ";"
 						}
 						alterStmts = append(alterStmts, def)
+					} else if dstDriverType == "mysql" || dstDriverType == "mariadb" {
+						alterStmts = append(alterStmts, buildMySQLCreateIndexSQL(dstDriverType, qTable, sIdx))
 					} else {
+						qIdxCols := make([]string, len(sIdx.Columns))
+						for k, col := range sIdx.Columns {
+							qIdxCols[k] = quoteIdentifier(dstDriverType, col)
+						}
+						uniqueKw := ""
+						if sIdx.IsUnique {
+							uniqueKw = "UNIQUE "
+						}
 						alterStmts = append(alterStmts, fmt.Sprintf("CREATE %sINDEX %s ON %s (%s);", uniqueKw, quoteIdentifier(dstDriverType, sIdx.Name), qTable, strings.Join(qIdxCols, ", ")))
 					}
-				} else if strings.Join(sIdx.Columns, ",") != strings.Join(dIdx.Columns, ",") || sIdx.IsUnique != dIdx.IsUnique || (dstDriverType == "qdrant" && !strings.EqualFold(sIdx.Type, dIdx.Type)) {
+				} else if indexesDiffer(dstDriverType, sIdx, dIdx) {
 					colDiffs = append(colDiffs, ColumnDiff{
 						ColumnName: "INDEX " + sIdx.Name,
 						Status:     "modified",
@@ -516,7 +525,9 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 						if !strings.HasSuffix(def, ";") {
 							def += ";"
 						}
-						alterStmts = append(alterStmts, fmt.Sprintf("DROP INDEX IF EXISTS %s;\n%s", qualifyDiffTable(dstDriverType, dstSchema, dIdx.Name), def))
+						alterStmts = append(alterStmts, fmt.Sprintf("DROP INDEX IF EXISTS %s;\n%s", qualifyDiffTable(dstDriverType, effectiveDstSchema, dIdx.Name), def))
+					} else if dstDriverType == "mysql" || dstDriverType == "mariadb" {
+						alterStmts = append(alterStmts, buildMySQLModifyIndexSQL(dstDriverType, qTable, dIdx.Name, sIdx))
 					} else {
 						alterStmts = append(alterStmts, fmt.Sprintf("-- Index %s.%s differs: target=(%s), source=(%s)", tblName, sIdx.Name, strings.Join(dIdx.Columns, ", "), sColsStr))
 					}
@@ -539,7 +550,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 					} else if dstDriverType == "mssql" || dstDriverType == "sqlserver" {
 						alterStmts = append(alterStmts, fmt.Sprintf("-- Extra index in target: DROP INDEX %s ON %s;", quoteIdentifier(dstDriverType, dIdx.Name), qTable))
 					} else {
-						alterStmts = append(alterStmts, fmt.Sprintf("-- Extra index in target: DROP INDEX %s;", qualifyDiffTable(dstDriverType, dstSchema, dIdx.Name)))
+						alterStmts = append(alterStmts, fmt.Sprintf("-- Extra index in target: DROP INDEX %s;", qualifyDiffTable(dstDriverType, effectiveDstSchema, dIdx.Name)))
 					}
 				}
 			}
@@ -640,23 +651,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 						SourceType: fmt.Sprintf("(%s) -> %s(%s)", colList, sFk.RefTable, refList),
 						Detail:     fmt.Sprintf("Missing FK in target ((%s) -> %s(%s))", colList, sFk.RefTable, refList),
 					})
-					qCols := make([]string, len(cols))
-					for k, c := range cols {
-						qCols[k] = quoteIdentifier(dstDriverType, c)
-					}
-					qRefs := make([]string, len(refs))
-					for k, c := range refs {
-						qRefs[k] = quoteIdentifier(dstDriverType, c)
-					}
-					fkStmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
-						qTable, quoteIdentifier(dstDriverType, fkName), strings.Join(qCols, ", "), quoteIdentifier(dstDriverType, sFk.RefTable), strings.Join(qRefs, ", "))
-					if sFk.OnDelete != "" && !strings.EqualFold(sFk.OnDelete, "NO ACTION") {
-						fkStmt += " ON DELETE " + sFk.OnDelete
-					}
-					if sFk.OnUpdate != "" && !strings.EqualFold(sFk.OnUpdate, "NO ACTION") {
-						fkStmt += " ON UPDATE " + sFk.OnUpdate
-					}
-					alterStmts = append(alterStmts, fkStmt+";")
+					alterStmts = append(alterStmts, buildAddForeignKeyStatement(dstDriverType, qTable, tblName, sFk))
 				}
 			}
 			for key, dFk := range dstFKs {
@@ -754,7 +749,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 		for _, vName := range viewNames {
 			_, inS := srcViews[vName]
 			_, inD := dstViews[vName]
-			qView := qualifyDiffTable(dstDriverType, dstSchema, vName)
+			qView := qualifyDiffTable(dstDriverType, effectiveDstSchema, vName)
 			if !inS && inD {
 				mig := fmt.Sprintf("-- Extra view in target: DROP VIEW %s;", qView)
 				res.ExtraTarget++
@@ -790,7 +785,7 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 				continue
 			}
 			if sDDL != normalizeMySQLDDL(dSt.DDL) {
-				mig := strings.TrimSpace(sDDL)
+				mig := ensureMySQLCreateOrReplaceView(strings.TrimSpace(sDDL))
 				if !strings.HasSuffix(mig, ";") {
 					mig += ";"
 				}
@@ -824,21 +819,24 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 					dstSeqs[o.Name] = true
 				}
 			}
-			for seqName := range srcSeqs {
-				if !dstSeqs[seqName] {
-					mig := fmt.Sprintf("CREATE SEQUENCE IF NOT EXISTS %s;", qualifyDiffTable(dstDriverType, dstSchema, seqName))
-					res.MissingTarget++
-					res.TableDiffs = append(res.TableDiffs, TableDiff{
-						TableName: "SEQUENCE " + seqName,
-						Status:    "missing_in_target",
-						Migration: mig,
-					})
-					migrationParts = append(migrationParts, mig)
+			seqNames := make([]string, 0, len(srcSeqs)+len(dstSeqs))
+			seenSeq := make(map[string]bool)
+			for n := range srcSeqs {
+				seenSeq[n] = true
+				seqNames = append(seqNames, n)
+			}
+			for n := range dstSeqs {
+				if !seenSeq[n] {
+					seqNames = append(seqNames, n)
 				}
 			}
-			for seqName := range dstSeqs {
-				if !srcSeqs[seqName] {
-					mig := fmt.Sprintf("-- Extra sequence in target: DROP SEQUENCE IF EXISTS %s;", qualifyDiffTable(dstDriverType, dstSchema, seqName))
+			sort.Strings(seqNames)
+			for _, seqName := range seqNames {
+				inS := srcSeqs[seqName]
+				inD := dstSeqs[seqName]
+				qSeq := qualifyDiffTable(dstDriverType, effectiveDstSchema, seqName)
+				if !inS && inD {
+					mig := fmt.Sprintf("-- Extra sequence in target: DROP SEQUENCE IF EXISTS %s;", qSeq)
 					res.ExtraTarget++
 					res.TableDiffs = append(res.TableDiffs, TableDiff{
 						TableName: "SEQUENCE " + seqName,
@@ -846,6 +844,48 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 						Migration: mig,
 					})
 					migrationParts = append(migrationParts, mig)
+					continue
+				}
+				sDDL, sErr := s.GetObjectDDL(srcConnID, srcDB, srcSchema, "sequence", seqName)
+				if inS && !inD {
+					mig := strings.TrimSpace(sDDL)
+					if sErr != nil || mig == "" {
+						mig = fmt.Sprintf("CREATE SEQUENCE IF NOT EXISTS %s;", qSeq)
+					} else if !strings.HasSuffix(mig, ";") {
+						mig += ";"
+					}
+					res.MissingTarget++
+					res.TableDiffs = append(res.TableDiffs, TableDiff{
+						TableName: "SEQUENCE " + seqName,
+						Status:    "missing_in_target",
+						Migration: mig,
+					})
+					migrationParts = append(migrationParts, mig)
+					continue
+				}
+				dDDL, dErr := s.GetObjectDDL(dstConnID, dstDB, dstSchema, "sequence", seqName)
+				if sErr == nil && dErr == nil && strings.TrimSpace(sDDL) != "" {
+					if normalizeMySQLDDL(sDDL) != normalizeMySQLDDL(dDDL) {
+						mig := strings.TrimSpace(sDDL)
+						if !strings.HasSuffix(mig, ";") {
+							mig += ";"
+						}
+						mig = fmt.Sprintf("DROP SEQUENCE IF EXISTS %s;\n%s", qSeq, mig)
+						res.Modified++
+						res.TableDiffs = append(res.TableDiffs, TableDiff{
+							TableName: "SEQUENCE " + seqName,
+							Status:    "modified",
+							ColumnDiffs: []ColumnDiff{{
+								ColumnName: "DEFINITION",
+								Status:     "modified",
+								Detail:     "Sequence DDL differs",
+							}},
+							Migration: mig,
+						})
+						migrationParts = append(migrationParts, mig)
+					} else {
+						res.Identical++
+					}
 				}
 			}
 		}
@@ -856,8 +896,10 @@ func (s *SchemaService) CompareSchemas(srcConnID, srcDB, srcSchema, dstConnID, d
 }
 
 var (
-	mysqlDefinerRe  = regexp.MustCompile(`(?i)\s+DEFINER\s*=\s*` + "`[^`]+`@`[^`]+`" + `\s*`)
-	mysqlAutoIncrRe = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT=\d+`)
+	mysqlDefinerRe         = regexp.MustCompile(`(?i)\s+DEFINER\s*=\s*` + "`[^`]+`@`[^`]+`" + `\s*`)
+	mysqlAutoIncrRe        = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT=\d+`)
+	mysqlCreateOrReplaceRe = regexp.MustCompile(`(?i)^\s*CREATE\s+OR\s+REPLACE\b`)
+	mysqlLeadingCreateRe   = regexp.MustCompile(`(?i)^\s*CREATE\b`)
 )
 
 func normalizeMySQLDDL(ddl string) string {
@@ -866,7 +908,198 @@ func normalizeMySQLDDL(ddl string) string {
 	return strings.TrimSpace(out)
 }
 
+func ensureMySQLCreateOrReplaceView(ddl string) string {
+	trimmed := strings.TrimSpace(ddl)
+	if mysqlCreateOrReplaceRe.MatchString(trimmed) {
+		return trimmed
+	}
+	return mysqlLeadingCreateRe.ReplaceAllString(trimmed, "CREATE OR REPLACE")
+}
+
+func normMySQLIndexType(t string) string {
+	u := strings.ToUpper(strings.TrimSpace(t))
+	if u == "" || u == "BTREE" {
+		return "BTREE"
+	}
+	return u
+}
+
+func mysqlIndexSubPartAt(idx driver.IndexMeta, i int) int {
+	if i < len(idx.SubParts) {
+		return idx.SubParts[i]
+	}
+	return 0
+}
+
+func mysqlIndexDescAt(idx driver.IndexMeta, i int) bool {
+	if i < len(idx.Descending) {
+		return idx.Descending[i]
+	}
+	return false
+}
+
+func mysqlIndexInvisible(idx driver.IndexMeta) bool {
+	return idx.IsVisible != nil && !*idx.IsVisible
+}
+
+func indexesDiffer(driverType string, sIdx, dIdx driver.IndexMeta) bool {
+	if strings.Join(sIdx.Columns, ",") != strings.Join(dIdx.Columns, ",") || sIdx.IsUnique != dIdx.IsUnique {
+		return true
+	}
+	drv := strings.ToLower(strings.TrimSpace(driverType))
+	if drv == "qdrant" {
+		return !strings.EqualFold(sIdx.Type, dIdx.Type)
+	}
+	if drv == "mysql" || drv == "mariadb" {
+		if normMySQLIndexType(sIdx.Type) != normMySQLIndexType(dIdx.Type) {
+			return true
+		}
+		if mysqlIndexInvisible(sIdx) != mysqlIndexInvisible(dIdx) {
+			return true
+		}
+		for i := range sIdx.Columns {
+			if mysqlIndexSubPartAt(sIdx, i) != mysqlIndexSubPartAt(dIdx, i) {
+				return true
+			}
+			if mysqlIndexDescAt(sIdx, i) != mysqlIndexDescAt(dIdx, i) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildMySQLIndexClause(driverType string, idx driver.IndexMeta) (prefix, colsSQL, visibility string) {
+	qCols := make([]string, len(idx.Columns))
+	for k, col := range idx.Columns {
+		trimmed := strings.TrimSpace(col)
+		var part string
+		if strings.HasPrefix(trimmed, "(") {
+			part = trimmed
+		} else {
+			part = quoteIdentifier(driverType, col)
+		}
+		if sp := mysqlIndexSubPartAt(idx, k); sp > 0 {
+			part = fmt.Sprintf("%s(%d)", part, sp)
+		}
+		if mysqlIndexDescAt(idx, k) {
+			part += " DESC"
+		}
+		qCols[k] = part
+	}
+
+	idxType := strings.ToUpper(strings.TrimSpace(idx.Type))
+	switch {
+	case idxType == "FULLTEXT":
+		prefix = "FULLTEXT INDEX "
+	case idxType == "SPATIAL":
+		prefix = "SPATIAL INDEX "
+	case idx.IsUnique || idxType == "UNIQUE":
+		prefix = "UNIQUE INDEX "
+	default:
+		prefix = "INDEX "
+	}
+
+	if mysqlIndexInvisible(idx) {
+		if strings.EqualFold(driverType, "mariadb") {
+			visibility = " IGNORED"
+		} else {
+			visibility = " INVISIBLE"
+		}
+	}
+
+	return prefix, strings.Join(qCols, ", "), visibility
+}
+
+func buildMySQLCreateIndexSQL(driverType, qTable string, idx driver.IndexMeta) string {
+	prefix, colsSQL, visibility := buildMySQLIndexClause(driverType, idx)
+	return fmt.Sprintf("CREATE %s%s ON %s (%s)%s;", prefix, quoteIdentifier(driverType, idx.Name), qTable, colsSQL, visibility)
+}
+
+func buildMySQLModifyIndexSQL(driverType, qTable, oldName string, newIdx driver.IndexMeta) string {
+	prefix, colsSQL, visibility := buildMySQLIndexClause(driverType, newIdx)
+	return fmt.Sprintf("ALTER TABLE %s DROP INDEX %s, ADD %s%s (%s)%s;", qTable, quoteIdentifier(driverType, oldName), prefix, quoteIdentifier(driverType, newIdx.Name), colsSQL, visibility)
+}
+
+func buildAddForeignKeyStatement(driverType, qTable, tblName string, fk driver.ForeignKeyMeta) string {
+	drv := strings.ToLower(strings.TrimSpace(driverType))
+	cols := fk.Columns
+	if len(cols) == 0 && fk.ColumnName != "" {
+		cols = []string{fk.ColumnName}
+	}
+	refs := fk.RefColumns
+	if len(refs) == 0 && fk.RefColumn != "" {
+		refs = []string{fk.RefColumn}
+	}
+	fkName := fk.ConstraintName
+	if fkName == "" {
+		fkName = fmt.Sprintf("fk_%s_%s", tblName, strings.Join(cols, "_"))
+	}
+	qCols := make([]string, len(cols))
+	for k, c := range cols {
+		qCols[k] = quoteIdentifier(drv, c)
+	}
+	qRefs := make([]string, len(refs))
+	for k, c := range refs {
+		qRefs[k] = quoteIdentifier(drv, c)
+	}
+	refTarget := quoteIdentifier(drv, fk.RefTable)
+	if fk.RefSchema != "" && (drv == "oracle" || drv == "postgres" || drv == "mssql" || drv == "sqlserver") {
+		refTarget = quoteIdentifier(drv, fk.RefSchema) + "." + refTarget
+	}
+
+	fkStmt := fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)",
+		qTable, quoteIdentifier(drv, fkName), strings.Join(qCols, ", "), refTarget, strings.Join(qRefs, ", "))
+
+	if drv == "oracle" {
+		onDel := strings.ToUpper(strings.TrimSpace(fk.OnDelete))
+		if onDel == "CASCADE" || onDel == "SET NULL" {
+			fkStmt += " ON DELETE " + onDel
+		}
+		onUpd := strings.ToUpper(strings.TrimSpace(fk.OnUpdate))
+		if onUpd != "" && onUpd != "NO ACTION" && onUpd != "RESTRICT" {
+			return fmt.Sprintf("-- Note: ON UPDATE %s is not supported in Oracle\n%s;", fk.OnUpdate, fkStmt)
+		}
+		return fkStmt + ";"
+	}
+
+	if fk.OnDelete != "" && !strings.EqualFold(fk.OnDelete, "NO ACTION") {
+		fkStmt += " ON DELETE " + fk.OnDelete
+	}
+	if fk.OnUpdate != "" && !strings.EqualFold(fk.OnUpdate, "NO ACTION") {
+		fkStmt += " ON UPDATE " + fk.OnUpdate
+	}
+	return fkStmt + ";"
+}
+
+func formatColumnDef(driverType string, col driver.ColumnMeta) string {
+	drv := strings.ToLower(strings.TrimSpace(driverType))
+	if drv == "mysql" || drv == "mariadb" {
+		return buildMySQLColumnDefinition(drv, col)
+	}
+	parts := []string{quoteIdentifier(drv, col.Name), col.DataType}
+	var defVal string
+	if drv == "postgres" {
+		defVal = normalizePGDefault(col)
+	} else {
+		defVal = strings.TrimSpace(col.DefaultValue)
+	}
+	if defVal != "" {
+		parts = append(parts, "DEFAULT "+defVal)
+	}
+	if !col.IsNullable {
+		parts = append(parts, "NOT NULL")
+	} else if drv != "oracle" {
+		parts = append(parts, "NULL")
+	}
+	return strings.Join(parts, " ")
+}
+
 func columnsDiffer(driverType string, sc, dc driver.ColumnMeta) bool {
+	return columnsDifferWithOpts(driverType, sc, dc, "", "", false)
+}
+
+func columnsDifferWithOpts(driverType string, sc, dc driver.ColumnMeta, srcTableCollation, dstTableCollation string, crossEngine bool) bool {
 	drv := strings.ToLower(strings.TrimSpace(driverType))
 	if !strings.EqualFold(sc.DataType, dc.DataType) || sc.IsNullable != dc.IsNullable {
 		return true
@@ -874,20 +1107,61 @@ func columnsDiffer(driverType string, sc, dc driver.ColumnMeta) bool {
 	if drv == "postgres" {
 		return normalizePGDefault(sc) != normalizePGDefault(dc)
 	}
+	if drv == "oracle" {
+		return strings.TrimSpace(sc.DefaultValue) != strings.TrimSpace(dc.DefaultValue)
+	}
 	if drv == "mysql" || drv == "mariadb" {
-		return buildMySQLColumnDefinition(drv, sc) != buildMySQLColumnDefinition(drv, dc)
+		return buildMySQLColumnDefinitionWithOpts(drv, sc, srcTableCollation, crossEngine) !=
+			buildMySQLColumnDefinitionWithOpts(drv, dc, dstTableCollation, crossEngine)
 	}
 	return false
 }
 
+func isMySQLBitLiteral(v string) bool {
+	s := strings.TrimSpace(v)
+	if len(s) >= 3 && (strings.HasPrefix(s, "b'") || strings.HasPrefix(s, "B'")) && strings.HasSuffix(s, "'") {
+		return true
+	}
+	return strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B")
+}
+
+func isStandardCrossEngineMySQLCollation(coll string) bool {
+	c := strings.ToLower(strings.TrimSpace(coll))
+	if c == "" || strings.HasSuffix(c, "_bin") || strings.HasSuffix(c, "_cs") {
+		return false
+	}
+	switch c {
+	case "utf8mb4_0900_ai_ci", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_uca1400_ai_ci":
+		return true
+	default:
+		return false
+	}
+}
+
 func buildMySQLColumnDefinition(driverType string, c driver.ColumnMeta) string {
+	return buildMySQLColumnDefinitionWithOpts(driverType, c, "", false)
+}
+
+func buildMySQLColumnDefinitionWithOpts(driverType string, c driver.ColumnMeta, tableCollation string, crossEngine bool) string {
 	var parts []string
 	parts = append(parts, quoteIdentifier(driverType, c.Name), c.DataType)
-	if c.CharacterSet != "" {
-		parts = append(parts, "CHARACTER SET "+c.CharacterSet)
-	}
+	skipCollation := false
 	if c.Collation != "" {
-		parts = append(parts, "COLLATE "+c.Collation)
+		if tableCollation != "" && strings.EqualFold(c.Collation, tableCollation) {
+			skipCollation = true
+		} else if crossEngine && isStandardCrossEngineMySQLCollation(c.Collation) {
+			skipCollation = true
+		}
+	} else if c.CharacterSet != "" && tableCollation != "" && strings.HasPrefix(strings.ToLower(tableCollation), strings.ToLower(c.CharacterSet)+"_") {
+		skipCollation = true
+	}
+	if !skipCollation {
+		if c.CharacterSet != "" {
+			parts = append(parts, "CHARACTER SET "+c.CharacterSet)
+		}
+		if c.Collation != "" {
+			parts = append(parts, "COLLATE "+c.Collation)
+		}
 	}
 	if (c.IsGenerated || c.ColumnKind == "VIRTUAL" || c.ColumnKind == "STORED" || c.ColumnKind == "PERSISTENT") && c.GenerationExpression != "" {
 		kind := c.ColumnKind
@@ -910,7 +1184,11 @@ func buildMySQLColumnDefinition(driverType string, c driver.ColumnMeta) string {
 				parts = append(parts, "DEFAULT "+c.DefaultValue)
 			}
 		case "literal":
-			parts = append(parts, fmt.Sprintf("DEFAULT '%s'", strings.ReplaceAll(strings.ReplaceAll(c.DefaultValue, `\`, `\\`), `'`, `''`)))
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.DataType)), "bit") && isMySQLBitLiteral(c.DefaultValue) {
+				parts = append(parts, "DEFAULT "+strings.TrimSpace(c.DefaultValue))
+			} else {
+				parts = append(parts, "DEFAULT "+sqlfmt.MySQLString(c.DefaultValue))
+			}
 		}
 		if c.OnUpdate != "" {
 			parts = append(parts, "ON UPDATE "+c.OnUpdate)
@@ -923,12 +1201,16 @@ func buildMySQLColumnDefinition(driverType string, c driver.ColumnMeta) string {
 		parts = append(parts, "INVISIBLE")
 	}
 	if c.Comment != "" {
-		parts = append(parts, fmt.Sprintf("COMMENT '%s'", strings.ReplaceAll(strings.ReplaceAll(c.Comment, `\`, `\\`), `'`, `''`)))
+		parts = append(parts, "COMMENT "+sqlfmt.MySQLString(c.Comment))
 	}
 	return strings.Join(parts, " ")
 }
 
 func buildModifyColumnSQL(driverType, qTable string, sc, dc driver.ColumnMeta) string {
+	return buildModifyColumnSQLWithOpts(driverType, qTable, sc, dc, "", false)
+}
+
+func buildModifyColumnSQLWithOpts(driverType, qTable string, sc, dc driver.ColumnMeta, srcTableCollation string, crossEngine bool) string {
 	drv := strings.ToLower(strings.TrimSpace(driverType))
 	qCol := quoteIdentifier(drv, sc.Name)
 	nullStr := "NULL"
@@ -938,7 +1220,7 @@ func buildModifyColumnSQL(driverType, qTable string, sc, dc driver.ColumnMeta) s
 
 	switch drv {
 	case "mysql", "mariadb":
-		return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", qTable, buildMySQLColumnDefinition(drv, sc))
+		return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s;", qTable, buildMySQLColumnDefinitionWithOpts(drv, sc, srcTableCollation, crossEngine))
 	case "postgres":
 		var parts []string
 		if !strings.EqualFold(sc.DataType, dc.DataType) {
@@ -964,11 +1246,21 @@ func buildModifyColumnSQL(driverType, qTable string, sc, dc driver.ColumnMeta) s
 	case "mssql", "sqlserver":
 		return fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s %s %s;", qTable, qCol, sc.DataType, nullStr)
 	case "oracle":
+		defClause := ""
+		sDef := strings.TrimSpace(sc.DefaultValue)
+		dDef := strings.TrimSpace(dc.DefaultValue)
+		if sDef != dDef {
+			if sDef == "" {
+				defClause = " DEFAULT NULL"
+			} else {
+				defClause = " DEFAULT " + sDef
+			}
+		}
 		nullClause := ""
 		if sc.IsNullable != dc.IsNullable {
 			nullClause = " " + nullStr
 		}
-		return fmt.Sprintf("ALTER TABLE %s MODIFY (%s %s%s);", qTable, qCol, sc.DataType, nullClause)
+		return fmt.Sprintf("ALTER TABLE %s MODIFY (%s %s%s%s);", qTable, qCol, sc.DataType, defClause, nullClause)
 	case "clickhouse":
 		return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s %s;", qTable, qCol, sc.DataType)
 	default:
@@ -1068,10 +1360,49 @@ func buildElasticsearchIndexMigration(indexName, ddlJSON string) string {
 	return fmt.Sprintf("PUT /%s\n%s", url.PathEscape(indexName), trimmed)
 }
 
-func buildESFieldMappingFromDataType(dataType string) map[string]any {
-	dt := strings.TrimSpace(dataType)
-	if strings.HasPrefix(dt, "text") {
-		if strings.Contains(dt, "+keyword") {
+func buildElasticsearchIndexMigrationFromColumns(indexName string, cols []driver.ColumnMeta) string {
+	props := make(map[string]any)
+	for _, sc := range cols {
+		if sc.Name == "_id" || sc.Name == "_score" {
+			continue
+		}
+		setNestedESProperty(props, sc.Name, buildESFieldMappingFromColumn(sc))
+	}
+	bodyBytes, _ := json.MarshalIndent(map[string]any{
+		"mappings": map[string]any{
+			"properties": props,
+		},
+	}, "", "  ")
+	return fmt.Sprintf("PUT /%s\n%s", url.PathEscape(indexName), string(bodyBytes))
+}
+
+func setNestedESProperty(root map[string]any, fieldPath string, mapping map[string]any) {
+	parts := strings.Split(fieldPath, ".")
+	curr := root
+	for i := 0; i < len(parts)-1; i++ {
+		part := parts[i]
+		existing, ok := curr[part].(map[string]any)
+		if !ok {
+			existing = map[string]any{"properties": map[string]any{}}
+			curr[part] = existing
+		}
+		subProps, ok := existing["properties"].(map[string]any)
+		if !ok {
+			subProps = make(map[string]any)
+			existing["properties"] = subProps
+		}
+		curr = subProps
+	}
+	curr[parts[len(parts)-1]] = mapping
+}
+
+func buildESFieldMappingFromColumn(sc driver.ColumnMeta) map[string]any {
+	dt := strings.TrimSpace(sc.DataType)
+	lowerDT := strings.ToLower(dt)
+	hasKeyword := strings.Contains(sc.Comment, ".keyword") || strings.Contains(lowerDT, "+keyword")
+
+	if strings.HasPrefix(lowerDT, "text") {
+		if hasKeyword {
 			return map[string]any{
 				"type": "text",
 				"fields": map[string]any{
@@ -1081,7 +1412,7 @@ func buildESFieldMappingFromDataType(dataType string) map[string]any {
 		}
 		return map[string]any{"type": "text"}
 	}
-	if strings.HasPrefix(dt, "dense_vector(") {
+	if strings.HasPrefix(lowerDT, "dense_vector(") {
 		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "dense_vector("), ")")
 		parts := strings.Split(inner, ",")
 		m := map[string]any{"type": "dense_vector"}
@@ -1099,7 +1430,7 @@ func buildESFieldMappingFromDataType(dataType string) map[string]any {
 		}
 		return m
 	}
-	if strings.HasPrefix(dt, "knn_vector(") {
+	if strings.HasPrefix(lowerDT, "knn_vector(") {
 		inner := strings.TrimSuffix(strings.TrimPrefix(dt, "knn_vector("), ")")
 		parts := strings.Split(inner, ",")
 		m := map[string]any{"type": "knn_vector"}
@@ -1111,10 +1442,49 @@ func buildESFieldMappingFromDataType(dataType string) map[string]any {
 		}
 		return m
 	}
-	if dt == "" || dt == "json" {
+	if lowerDT == "" || lowerDT == "json" || lowerDT == "jsonb" {
 		return map[string]any{"type": "object"}
 	}
+	// Map common SQL data types to valid Elasticsearch field types when migrating from SQL sources.
+	baseType := lowerDT
+	if idx := strings.Index(baseType, "("); idx > 0 {
+		baseType = strings.TrimSpace(baseType[:idx])
+	}
+	switch baseType {
+	case "varchar", "character varying", "char", "character", "nvarchar", "nchar", "varchar2", "nvarchar2", "clob", "nclob", "tinytext", "mediumtext", "longtext", "string":
+		if hasKeyword {
+			return map[string]any{
+				"type": "text",
+				"fields": map[string]any{
+					"keyword": map[string]any{"type": "keyword", "ignore_above": 256},
+				},
+			}
+		}
+		return map[string]any{"type": "text"}
+	case "int", "int4", "integer", "mediumint":
+		return map[string]any{"type": "integer"}
+	case "bigint", "int8":
+		return map[string]any{"type": "long"}
+	case "smallint", "int2":
+		return map[string]any{"type": "short"}
+	case "tinyint":
+		return map[string]any{"type": "byte"}
+	case "bool", "boolean":
+		return map[string]any{"type": "boolean"}
+	case "float", "real", "float4", "binary_float":
+		return map[string]any{"type": "float"}
+	case "double", "double precision", "float8", "numeric", "decimal", "number", "binary_double":
+		return map[string]any{"type": "double"}
+	case "date", "datetime", "datetime2", "timestamp", "timestamptz", "timestamp with time zone", "timestamp without time zone":
+		return map[string]any{"type": "date"}
+	case "uuid":
+		return map[string]any{"type": "keyword"}
+	}
 	return map[string]any{"type": dt}
+}
+
+func buildESFieldMappingFromDataType(dataType string) map[string]any {
+	return buildESFieldMappingFromColumn(driver.ColumnMeta{DataType: dataType})
 }
 
 func buildMongoIndexKeysJSON(cols []string) string {
@@ -1138,4 +1508,3 @@ func buildMongoIndexKeysJSON(cols []string) string {
 	}
 	return "{ " + strings.Join(parts, ", ") + " }"
 }
-

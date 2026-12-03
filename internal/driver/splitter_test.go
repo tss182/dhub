@@ -463,3 +463,25 @@ GO -- trailing comment`
 		t.Fatalf("SplitMSSQLBatches =\n%#v\nwant:\n%#v", got, want)
 	}
 }
+
+func TestReadOnlyMSSQLBlocksPassThrough(t *testing.T) {
+	blocked := []string{
+		"SELECT * FROM OPENQUERY(LS, 'DELETE FROM t')",
+		"SELECT * FROM OPENROWSET('SQLNCLI','Server=.;Trusted_Connection=yes;','EXEC xp_cmdshell ''whoami''')",
+		"SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Data Source=srv;User ID=sa;Password=pw').db.dbo.t",
+		"SELECT * FROM OPENXML(@idoc, '/ROOT/Customer', 1)",
+		"SELECT NEXT VALUE FOR dbo.seq",
+		"SELECT (NEXT /*c*/ VALUE FOR dbo.seq)",
+	}
+	for _, dialect := range []string{"mssql", "sqlserver"} {
+		for _, q := range blocked {
+			if IsReadOnlySafeQueryForDialect(q, dialect) {
+				t.Errorf("expected IsReadOnlySafeQueryForDialect(%q, %q) = false", q, dialect)
+			}
+		}
+		allowed := "SELECT * FROM dbo.t WHERE note = 'openquery' AND other = 'openrowset opendatasource'"
+		if !IsReadOnlySafeQueryForDialect(allowed, dialect) {
+			t.Errorf("expected IsReadOnlySafeQueryForDialect(%q, %q) = true", allowed, dialect)
+		}
+	}
+}

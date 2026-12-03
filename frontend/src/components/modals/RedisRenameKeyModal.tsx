@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Pencil, ArrowRight } from 'lucide-react';
 import { QueryService } from '../../../bindings/dhub/internal/services';
 import { alertSuccess, alertError } from '../../stores/useAlertStore';
+import { quoteRedisArg } from '../../utils/redisQuote';
 
 interface RedisRenameKeyModalProps {
   isOpen: boolean;
@@ -21,7 +22,15 @@ export const RedisRenameKeyModal: React.FC<RedisRenameKeyModalProps> = ({
   onSuccess,
 }) => {
   const [newKeyName, setNewKeyName] = useState(oldKeyName);
+  const [overwrite, setOverwrite] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setNewKeyName(oldKeyName);
+      setOverwrite(false);
+    }
+  }, [isOpen, oldKeyName]);
 
   if (!isOpen) return null;
 
@@ -39,7 +48,8 @@ export const RedisRenameKeyModal: React.FC<RedisRenameKeyModalProps> = ({
 
     setIsSubmitting(true);
     try {
-      const sql = `RENAME ${JSON.stringify(oldKeyName)} ${JSON.stringify(finalNew)}`;
+      const cmd = overwrite ? 'RENAME' : 'RENAMENX';
+      const sql = `${cmd} ${quoteRedisArg(oldKeyName)} ${quoteRedisArg(finalNew)}`;
       const res = await QueryService.ExecuteQuery({
         executionId: 'rename-key-' + Date.now(),
         connectionId,
@@ -51,6 +61,13 @@ export const RedisRenameKeyModal: React.FC<RedisRenameKeyModalProps> = ({
 
       if (res?.error) {
         alertError(`Failed to rename key: ${res.error}`);
+        return;
+      }
+
+      if (!overwrite && String(res?.rows?.[0]?.[0]) === '0') {
+        alertError(
+          `Target key "${finalNew}" already exists. Enable "Overwrite if target key already exists" to replace it.`
+        );
         return;
       }
 
@@ -118,6 +135,16 @@ export const RedisRenameKeyModal: React.FC<RedisRenameKeyModalProps> = ({
               className="w-full bg-[#101115] border border-[#2b2e3a] focus:border-blue-500 px-3 py-1.5 text-xs text-white outline-none rounded-lg font-mono"
             />
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={overwrite}
+              onChange={(e) => setOverwrite(e.target.checked)}
+              className="rounded border-[#2b2e3a] bg-[#101115] text-blue-500 focus:ring-0"
+            />
+            <span>Overwrite if target key already exists (uses RENAME instead of RENAMENX)</span>
+          </label>
 
           {/* Footer */}
           <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[#272932]">

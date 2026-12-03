@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Plus,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { QueryService } from '../../../bindings/dhub/internal/services';
 import { alertSuccess, alertError } from '../../stores/useAlertStore';
+import { quoteRedisArg } from '../../utils/redisQuote';
 
 interface RedisAddKeyModalProps {
   isOpen: boolean;
@@ -48,7 +49,25 @@ export const RedisAddKeyModal: React.FC<RedisAddKeyModalProps> = ({
   const [ttlMode, setTtlMode] = useState<'persist' | 'custom'>('persist');
   const [ttlAmount, setTtlAmount] = useState('3600');
   const [ttlUnit, setTtlUnit] = useState<'s' | 'm' | 'h' | 'd'>('s');
+  const [overwrite, setOverwrite] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setKeyName('');
+      setKeyType('string');
+      setStringValue('');
+      setHashEntries([{ field: '', value: '' }]);
+      setListEntries(['']);
+      setListPushSide('RPUSH');
+      setSetMembers(['']);
+      setZsetMembers([{ member: '', score: 1 }]);
+      setTtlMode('persist');
+      setTtlAmount('3600');
+      setTtlUnit('s');
+      setOverwrite(false);
+    }
+  }, [isOpen]);
 
   // Auto-detect JSON formatting for String value
   const isJson = useMemo(() => {
@@ -72,49 +91,54 @@ export const RedisAddKeyModal: React.FC<RedisAddKeyModalProps> = ({
 
   const generatedCommands = useMemo(() => {
     const k = keyName.trim() || 'my_key';
+    const qk = quoteRedisArg(k);
     const cmds: string[] = [];
+
+    if (overwrite && keyType !== 'string') {
+      cmds.push(`DEL ${qk}`);
+    }
 
     switch (keyType) {
       case 'string':
-        cmds.push(`SET ${JSON.stringify(k)} ${JSON.stringify(stringValue)}`);
+        cmds.push(`SET ${qk} ${quoteRedisArg(stringValue)}${overwrite ? '' : ' NX'}`);
         break;
       case 'hash': {
         const valid = hashEntries.filter((h) => h.field.trim() !== '');
         if (valid.length > 0) {
-          const parts = valid.map((h) => `${JSON.stringify(h.field.trim())} ${JSON.stringify(h.value)}`).join(' ');
-          cmds.push(`HSET ${JSON.stringify(k)} ${parts}`);
+          const parts = valid.map((h) => `${quoteRedisArg(h.field.trim())} ${quoteRedisArg(h.value)}`).join(' ');
+          cmds.push(`HSET ${qk} ${parts}`);
         } else {
-          cmds.push(`HSET ${JSON.stringify(k)} "field" "value"`);
+          cmds.push(`HSET ${qk} "field" "value"`);
         }
         break;
       }
       case 'list': {
         const valid = listEntries.filter((item) => item !== '');
         if (valid.length > 0) {
-          const parts = valid.map((item) => JSON.stringify(item)).join(' ');
-          cmds.push(`${listPushSide} ${JSON.stringify(k)} ${parts}`);
+          const parts = valid.map((item) => quoteRedisArg(item)).join(' ');
+          cmds.push(`${listPushSide} ${qk} ${parts}`);
         } else {
-          cmds.push(`${listPushSide} ${JSON.stringify(k)} "item1"`);
+          cmds.push(`${listPushSide} ${qk} "item1"`);
         }
         break;
       }
       case 'set': {
         const valid = setMembers.filter((m) => m.trim() !== '');
         if (valid.length > 0) {
-          const parts = valid.map((m) => JSON.stringify(m.trim())).join(' ');
-          cmds.push(`SADD ${JSON.stringify(k)} ${parts}`);
+          const parts = valid.map((m) => quoteRedisArg(m.trim())).join(' ');
+          cmds.push(`SADD ${qk} ${parts}`);
         } else {
-          cmds.push(`SADD ${JSON.stringify(k)} "member1"`);
+          cmds.push(`SADD ${qk} "member1"`);
         }
         break;
       }
       case 'zset': {
         const valid = zsetMembers.filter((z) => z.member.trim() !== '');
         if (valid.length > 0) {
-          const parts = valid.map((z) => `${z.score} ${JSON.stringify(z.member.trim())}`).join(' ');
-          cmds.push(`ZADD ${JSON.stringify(k)} ${parts}`);
+          const parts = valid.map((z) => `${z.score} ${quoteRedisArg(z.member.trim())}`).join(' ');
+          cmds.push(`ZADD ${qk} ${parts}`);
         } else {
-          cmds.push(`ZADD ${JSON.stringify(k)} 1 "member1"`);
+          cmds.push(`ZADD ${qk} 1 "member1"`);
         }
         break;
       }
@@ -123,11 +147,11 @@ export const RedisAddKeyModal: React.FC<RedisAddKeyModalProps> = ({
     if (ttlMode === 'custom') {
       const multiplier = ttlUnit === 'd' ? 86400 : ttlUnit === 'h' ? 3600 : ttlUnit === 'm' ? 60 : 1;
       const secs = Math.max(1, (parseInt(ttlAmount, 10) || 1) * multiplier);
-      cmds.push(`EXPIRE ${JSON.stringify(k)} ${secs}`);
+      cmds.push(`EXPIRE ${qk} ${secs}`);
     }
 
     return cmds;
-  }, [keyName, keyType, stringValue, hashEntries, listEntries, listPushSide, setMembers, zsetMembers, ttlMode, ttlAmount, ttlUnit]);
+  }, [keyName, keyType, stringValue, hashEntries, listEntries, listPushSide, setMembers, zsetMembers, ttlMode, ttlAmount, ttlUnit, overwrite]);
 
   if (!isOpen) return null;
 
@@ -141,6 +165,25 @@ export const RedisAddKeyModal: React.FC<RedisAddKeyModalProps> = ({
 
     setIsSubmitting(true);
     try {
+      if (!overwrite) {
+        const existsRes = await QueryService.ExecuteQuery({
+          executionId: 'exists-key-' + Date.now(),
+          connectionId,
+          database,
+          sql: `EXISTS ${quoteRedisArg(finalKey)}`,
+          limit: 10,
+          offset: 0,
+        } as any);
+        if (existsRes?.error) {
+          alertError(`Failed to check key existence: ${existsRes.error}`);
+          return;
+        }
+        if (Number(existsRes?.rows?.[0]?.[0]) > 0) {
+          alertError(`Key "${finalKey}" already exists. Enable "Overwrite existing key" to replace it.`);
+          return;
+        }
+      }
+
       const fullCmd = generatedCommands.join('\n');
       const res = await QueryService.ExecuteQuery({
         executionId: 'add-key-' + Date.now(),
@@ -528,6 +571,16 @@ export const RedisAddKeyModal: React.FC<RedisAddKeyModalProps> = ({
               {generatedCommands.join('\n')}
             </pre>
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={overwrite}
+              onChange={(e) => setOverwrite(e.target.checked)}
+              className="rounded border-[#2b2e3a] bg-[#101115] text-emerald-500 focus:ring-0"
+            />
+            <span>Overwrite existing key if it already exists</span>
+          </label>
 
           {/* Footer buttons */}
           <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[#272932]">

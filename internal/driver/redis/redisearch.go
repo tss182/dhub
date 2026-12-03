@@ -16,7 +16,7 @@ import (
 )
 
 // listRediSearchIndices queries FT._LIST best-effort. Returns nil when RediSearch is not loaded.
-func (r *RedisDriver) listRediSearchIndices(ctx context.Context, conn *redis.Conn, database string) []driver.ObjectSummary {
+func (r *RedisDriver) listRediSearchIndices(ctx context.Context, conn *redis.Client, database string) []driver.ObjectSummary {
 	res, err := conn.Do(ctx, "FT._LIST").Result()
 	if err != nil {
 		return nil
@@ -78,7 +78,7 @@ func respPairSliceToMap(v any) map[string]any {
 	}
 }
 
-func (r *RedisDriver) getRediSearchStructure(ctx context.Context, conn *redis.Conn, database, indexName string) (*driver.TableStructure, error) {
+func (r *RedisDriver) getRediSearchStructure(ctx context.Context, conn *redis.Client, database, indexName string) (*driver.TableStructure, error) {
 	rawInfo, err := conn.Do(ctx, "FT.INFO", indexName).Result()
 	if err != nil {
 		return nil, err
@@ -156,7 +156,7 @@ func (r *RedisDriver) getRediSearchStructure(ctx context.Context, conn *redis.Co
 	return structure, nil
 }
 
-func (r *RedisDriver) countRediSearchIndex(ctx context.Context, conn *redis.Conn, indexName string) (int64, bool) {
+func (r *RedisDriver) countRediSearchIndex(ctx context.Context, conn *redis.Client, indexName string) (int64, bool) {
 	res, err := conn.Do(ctx, "FT.SEARCH", indexName, "*", "LIMIT", "0", "0").Result()
 	if err != nil {
 		return 0, false
@@ -176,7 +176,7 @@ func (r *RedisDriver) countRediSearchIndex(ctx context.Context, conn *redis.Conn
 	return 0, false
 }
 
-func (r *RedisDriver) executeRediSearchBrowse(ctx context.Context, conn *redis.Conn, req driver.QueryRequest, indexName string, start time.Time) (*driver.QueryResult, error) {
+func (r *RedisDriver) executeRediSearchBrowse(ctx context.Context, conn *redis.Client, req driver.QueryRequest, indexName string, start time.Time) (*driver.QueryResult, error) {
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 100
@@ -425,7 +425,7 @@ func generateRediSearchDML(changes []driver.RowChange) []string {
 	return statements
 }
 
-func applyRediSearchChanges(ctx context.Context, conn *redis.Conn, changes []driver.RowChange) (int64, error) {
+func applyRediSearchChanges(ctx context.Context, conn *redis.Client, changes []driver.RowChange) (int64, error) {
 	var affected int64
 	for _, c := range changes {
 		docKey := fmt.Sprintf("%v", c.PrimaryKey["_key"])

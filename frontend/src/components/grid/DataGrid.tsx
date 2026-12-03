@@ -9,6 +9,7 @@ import { useAlertStore, alertWarning, alertSuccess, alertError, confirmDialog } 
 import { SchemaService, QueryService } from '../../../bindings/dhub/internal/services';
 import { ForeignKeyMeta } from '../../types/domain';
 import { quoteSqlIdentifier } from '../../utils/sqlIdentifier';
+import { parseDisplayTtlToModal } from '../../utils/redisQuote';
 import {
   RefreshCw,
   RotateCcw,
@@ -422,33 +423,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
     const cur = String(currentDisplayVal ?? 'no ttl').trim();
     setTtlModal({ rowIndex, keyName, currentTtl: cur, isInsert });
 
-    if (cur === 'no ttl' || cur === '-1' || cur === 'persist' || cur === '') {
-      setTtlMode('persist');
-      setTtlAmount('3600');
-      setTtlUnit('s');
-    } else {
-      setTtlMode('custom');
-      const lower = cur.toLowerCase();
-      if (lower.endsWith('days') || lower.endsWith('day') || lower.endsWith('d')) {
-        setTtlAmount(lower.replace(/(days|day|d)/g, '').trim() || '1');
-        setTtlUnit('d');
-      } else if (lower.endsWith('hours') || lower.endsWith('hour') || lower.endsWith('h')) {
-        setTtlAmount(lower.replace(/(hours|hour|h)/g, '').trim() || '1');
-        setTtlUnit('h');
-      } else if (lower.endsWith('minutes') || lower.endsWith('minute') || lower.endsWith('m')) {
-        setTtlAmount(lower.replace(/(minutes|minute|m)/g, '').trim() || '1');
-        setTtlUnit('m');
-      } else if (lower.endsWith('seconds') || lower.endsWith('second') || lower.endsWith('s')) {
-        setTtlAmount(lower.replace(/(seconds|second|s)/g, '').trim() || '60');
-        setTtlUnit('s');
-      } else if (!isNaN(Number(cur))) {
-        setTtlAmount(cur);
-        setTtlUnit('s');
-      } else {
-        setTtlAmount('3600');
-        setTtlUnit('s');
-      }
-    }
+    const parsed = parseDisplayTtlToModal(currentDisplayVal);
+    setTtlMode(parsed.mode);
+    setTtlAmount(parsed.amount);
+    setTtlUnit(parsed.unit);
   };
 
   const handleSaveTtl = (applyImmediately: boolean = false) => {

@@ -252,6 +252,7 @@ const CAPABILITY_MAP: Record<string, DriverCapabilities> = {
     supportsSqlDmlCopy: false,
     supportsDocumentView: true,
     supportsAggregationPipeline: true,
+    supportsVectorSearch: true,
     backupToolLabel: 'mongodump',
   },
   redis: {
@@ -277,6 +278,7 @@ const CAPABILITY_MAP: Record<string, DriverCapabilities> = {
     supportsMoveTable: false,
     supportsDatabaseAlter: false,
     supportsSqlDmlCopy: false,
+    supportsVectorSearch: true,
     backupToolLabel: 'redis-cli',
   },
   qdrant: {

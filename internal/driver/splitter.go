@@ -1337,11 +1337,55 @@ func IsReadOnlySafeQueryForDialect(sql, dialect string) bool {
 			return false
 		}
 	}
+	if d == "mssql" || d == "sqlserver" {
+		if containsStandaloneWord(sanitizedUpper,
+			"OPENQUERY", "OPENROWSET", "OPENDATASOURCE", "OPENXML",
+			"WRITETEXT", "UPDATETEXT",
+		) {
+			return false
+		}
+		if containsKeywordSequence(sanitizedUpper, "NEXT", "VALUE", "FOR") {
+			return false
+		}
+	}
 	// Block SELECT ... INTO OUTFILE / INTO DUMPFILE
 	if containsStandaloneWord(sanitizedUpper, "OUTFILE") || containsStandaloneWord(sanitizedUpper, "DUMPFILE") {
 		return false
 	}
 	return true
+}
+
+func containsKeywordSequence(upperSanitized string, seq ...string) bool {
+	if len(seq) == 0 {
+		return false
+	}
+	runes := []rune(upperSanitized)
+	n := len(runes)
+	matched := 0
+	for i := 0; i < n; i++ {
+		r := runes[i]
+		if isIdentChar(r) && (i == 0 || !isIdentChar(runes[i-1])) {
+			j := i
+			for j < n && isIdentChar(runes[j]) {
+				j++
+			}
+			word := string(runes[i:j])
+			if word == seq[matched] {
+				matched++
+				if matched == len(seq) {
+					return true
+				}
+			} else if word == seq[0] {
+				matched = 1
+			} else {
+				matched = 0
+			}
+			i = j - 1
+		} else if !unicode.IsSpace(r) {
+			matched = 0
+		}
+	}
+	return false
 }
 
 func containsFunctionCall(upperSQL, fnName string) bool {

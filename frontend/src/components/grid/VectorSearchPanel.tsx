@@ -28,6 +28,7 @@ import {
 } from '../../utils/pgvector';
 import { QueryService } from '../../../bindings/dhub/internal/services';
 import { EmbeddingBackfillModal } from '../modals/EmbeddingBackfillModal';
+import { quoteRedisArg } from '../../utils/redisQuote';
 
 export type VectorDistanceMetric = 'cosine' | 'l2' | 'ip' | 'l1' | 'hamming' | 'jaccard';
 
@@ -103,6 +104,89 @@ function quotePgIdent(ident: string): string {
 
 function quoteChIdent(ident: string): string {
   return `\`${ident.replace(/`/g, '``')}\``;
+}
+
+export interface ClickHouseVectorSearchParams {
+  database?: string;
+  schema?: string;
+  tableName: string;
+  vectorCol: string;
+  vectorDataType?: string;
+  vecJson: string;
+  metric: VectorDistanceMetric;
+  filter?: string;
+  threshold?: number | null;
+  limit: number;
+  offset?: number;
+}
+
+export function buildClickHouseVectorSearchSql({
+  database,
+  schema,
+  tableName,
+  vectorCol,
+  vectorDataType,
+  vecJson,
+  metric,
+  filter = '',
+  threshold = null,
+  limit,
+  offset = 0,
+}: ClickHouseVectorSearchParams): string {
+  const chDb = database || (schema && schema !== 'main' ? schema : '');
+  const qualifiedTbl = chDb
+    ? `${quoteChIdent(chDb)}.${quoteChIdent(tableName)}`
+    : quoteChIdent(tableName);
+  const colQ = quoteChIdent(vectorCol);
+
+  const dtLower = (vectorDataType || '').toLowerCase();
+  const elemType = dtLower.includes('bfloat16')
+    ? 'BFloat16'
+    : dtLower.includes('float64')
+    ? 'Float64'
+    : 'Float32';
+  const vecExpr = `CAST(${vecJson} AS Array(${elemType}))`;
+
+  const distExpr =
+    metric === 'l2'
+      ? `L2Distance(${colQ}, ${vecExpr})`
+      : metric === 'l1'
+      ? `L1Distance(${colQ}, ${vecExpr})`
+      : metric === 'ip'
+      ? `dotProduct(${colQ}, ${vecExpr})`
+      : `cosineDistance(${colQ}, ${vecExpr})`;
+
+  const scoreExpr =
+    metric === 'l2' || metric === 'l1'
+      ? `${distExpr} AS distance`
+      : metric === 'ip'
+      ? `${distExpr} AS score`
+      : `1 - ${distExpr} AS score`;
+
+  const orderExpr =
+    metric === 'l2' || metric === 'l1'
+      ? 'distance ASC'
+      : metric === 'ip'
+      ? `${distExpr} DESC`
+      : `${distExpr} ASC`;
+
+  const whereParts: string[] = [`notEmpty(${colQ})`];
+  const cleanFilter = filter.trim().replace(/^where\s+/i, '');
+  if (cleanFilter) {
+    whereParts.push(`(${cleanFilter})`);
+  }
+  if (threshold !== null) {
+    if (metric === 'l2' || metric === 'l1') {
+      whereParts.push(`${distExpr} <= ${threshold}`);
+    } else if (metric === 'ip') {
+      whereParts.push(`${distExpr} >= ${threshold}`);
+    } else {
+      whereParts.push(`${distExpr} <= ${Number((1 - threshold).toFixed(6))}`);
+    }
+  }
+  const whereSql = `\nWHERE ${whereParts.join(' AND ')}`;
+  const offsetSql = offset > 0 ? ` OFFSET ${offset}` : '';
+  return `SELECT *, ${scoreExpr}\nFROM ${qualifiedTbl}${whereSql}\nORDER BY ${orderExpr}\nLIMIT ${limit}${offsetSql};`;
 }
 
 function parseVectorText(raw: string): number[] | number[][] | null {
@@ -1128,54 +1212,32 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
 
     if (driver === 'redis') {
       const prefix = filter ? `(${filter})` : '*';
+      const idxQ = quoteRedisArg(tableName);
       if (threshold !== null) {
         const rangeQuery =
           prefix === '*'
             ? `@${activeVectorCol}:[VECTOR_RANGE $r $vec]=>{$YIELD_DISTANCE_AS: score}`
             : `${prefix} @${activeVectorCol}:[VECTOR_RANGE $r $vec]=>{$YIELD_DISTANCE_AS: score}`;
-        return `FT.SEARCH ${tableName} "${rangeQuery}" PARAMS 4 r ${threshold} vec '${vecJson}' SORTBY score ASC LIMIT 0 ${k} DIALECT 2`;
+        return `FT.SEARCH ${idxQ} ${quoteRedisArg(rangeQuery)} PARAMS 4 r ${threshold} vec '${vecJson}' SORTBY score ASC LIMIT 0 ${k} DIALECT 2`;
       }
-      return `FT.SEARCH ${tableName} "${prefix}=>[KNN $K @${activeVectorCol} $vec AS score]" PARAMS 4 K ${k} vec '${vecJson}' SORTBY score ASC LIMIT 0 ${k} DIALECT 2`;
+      const knnQuery = `${prefix}=>[KNN $K @${activeVectorCol} $vec AS score]`;
+      return `FT.SEARCH ${idxQ} ${quoteRedisArg(knnQuery)} PARAMS 4 K ${k} vec '${vecJson}' SORTBY score ASC LIMIT 0 ${k} DIALECT 2`;
     }
 
     if (driver === 'clickhouse') {
-      const chDb = database || (schema && schema !== 'main' ? schema : '');
-      const qualifiedTbl = chDb
-        ? `${quoteChIdent(chDb)}.${quoteChIdent(tableName)}`
-        : quoteChIdent(tableName);
-      const colQ = quoteChIdent(activeVectorCol);
-
-      const distExpr =
-        metric === 'l2'
-          ? `L2Distance(${colQ}, ${vecJson})`
-          : metric === 'ip'
-          ? `dotProduct(${colQ}, ${vecJson})`
-          : `cosineDistance(${colQ}, ${vecJson})`;
-
-      const scoreExpr =
-        metric === 'l2'
-          ? `${distExpr} AS distance`
-          : metric === 'ip'
-          ? `${distExpr} AS score`
-          : `1 - ${distExpr} AS score`;
-
-      const orderDir = metric === 'ip' ? 'DESC' : 'ASC';
-
-      const whereParts: string[] = [];
-      if (filter) {
-        whereParts.push(`(${filter.replace(/^where\s+/i, '')})`);
-      }
-      if (threshold !== null) {
-        if (metric === 'l2') {
-          whereParts.push(`${distExpr} <= ${threshold}`);
-        } else if (metric === 'ip') {
-          whereParts.push(`${distExpr} >= ${threshold}`);
-        } else {
-          whereParts.push(`${distExpr} <= ${Number((1 - threshold).toFixed(6))}`);
-        }
-      }
-      const whereSql = whereParts.length > 0 ? `\nWHERE ${whereParts.join(' AND ')}` : '';
-      return `SELECT *, ${scoreExpr}\nFROM ${qualifiedTbl}${whereSql}\nORDER BY ${distExpr} ${orderDir}\nLIMIT ${k};`;
+      return buildClickHouseVectorSearchSql({
+        database,
+        schema,
+        tableName,
+        vectorCol: activeVectorCol,
+        vectorDataType: activeVectorMeta?.dataType || activeVectorMeta?.rawType,
+        vecJson,
+        metric,
+        limit: k,
+        offset: searchOffset,
+        filter,
+        threshold,
+      });
     }
 
     // PostgreSQL (pgvector 0.7 / 0.8+: vector, halfvec, sparsevec, bit, 2-stage, hybrid RRF, by_row)
@@ -1860,12 +1922,13 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
               <div className="flex items-center gap-1">
                 <span className="text-[11px] text-zinc-500">Metric:</span>
                 <select
-                  value={metric === 'l2' || metric === 'ip' ? metric : 'cosine'}
+                  value={metric === 'l2' || metric === 'l1' || metric === 'ip' ? metric : 'cosine'}
                   onChange={(e) => setMetric(e.target.value as VectorDistanceMetric)}
                   className="rounded bg-[#101115] border border-[#272932] px-2 py-1 text-[11px] text-zinc-200 focus:border-violet-500 focus:outline-none"
                 >
                   <option value="cosine">Cosine (cosineDistance)</option>
                   <option value="l2">L2 (L2Distance)</option>
+                  <option value="l1">L1 (L1Distance)</option>
                   <option value="ip">Inner Product (dotProduct)</option>
                 </select>
               </div>

@@ -8,10 +8,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +39,7 @@ import (
 	go_ora "github.com/sijms/go-ora/v2"
 	mongoopts "go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"go.mongodb.org/mongo-driver/x/mongo/driver/connstring"
 )
 
 type Session struct {
@@ -483,56 +486,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 
 		return redisdriver.NewRedisDriverWithOptions(redisOpts, cfg.IsReadOnly)
 	case "mssql", "sqlserver":
-		if port <= 0 {
-			port = 1433
-		}
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		dbName := strings.TrimSpace(cfg.DatabaseName)
-		if dbName == "" {
-			dbName = "master"
-		}
-
-		u := &url.URL{
-			Scheme: "sqlserver",
-			Host:   fmt.Sprintf("%s:%d", host, port),
-		}
-		if cfg.Username != "" || cfg.Password != "" {
-			u.User = url.UserPassword(cfg.Username, cfg.Password)
-		}
-		q := u.Query()
-		q.Set("database", dbName)
-		if cfg.IsReadOnly {
-			q.Set("ApplicationIntent", "ReadOnly")
-		}
-
-		switch strings.ToLower(strings.TrimSpace(cfg.SSLMode)) {
-		case "require", "required", "prefer", "preferred":
-			q.Set("encrypt", "true")
-			q.Set("trustservercertificate", "true")
-		case "verify-ca":
-			q.Set("encrypt", "true")
-			q.Set("trustservercertificate", "false")
-			if cfg.SSLCAPath != "" {
-				q.Set("certificate", cfg.SSLCAPath)
-			}
-		case "verify-full", "verify-identity":
-			q.Set("encrypt", "true")
-			q.Set("trustservercertificate", "false")
-			if cfg.SSLCAPath != "" {
-				q.Set("certificate", cfg.SSLCAPath)
-			}
-			if cfg.SSHEnabled && strings.TrimSpace(cfg.Host) != "" {
-				q.Set("hostNameInCertificate", strings.TrimSpace(cfg.Host))
-			}
-		default:
-			q.Set("encrypt", "disable")
-			q.Set("trustservercertificate", "true")
-		}
-
-		u.RawQuery = q.Encode()
-		return mssql.NewMSSQLDriver(u.String())
+		return mssql.NewMSSQLDriver(buildMSSQLDSN(cfg, host, port))
 	case "mongodb", "mongo":
 		return buildMongoDriver(cfg, host, port)
 	case "qdrant":
@@ -719,6 +673,23 @@ func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 	}
 	remoteHost := rawHost
 	remotePort := cfg.Port
+	if strings.HasPrefix(rawHost, "mongodb://") || strings.HasPrefix(rawHost, "mongodb+srv://") {
+		cs, err := connstring.ParseAndValidate(rawHost)
+		if err != nil {
+			cs, err = connstring.Parse(rawHost)
+		}
+		if err == nil && len(cs.Hosts) > 0 {
+			if h, p := parseMongoFirstHostPort(cs.Hosts); h != "" {
+				remoteHost = h
+				if p > 0 {
+					remotePort = p
+				} else if remotePort <= 0 {
+					remotePort = 27017
+				}
+				return remoteHost, remotePort
+			}
+		}
+	}
 	if strings.HasPrefix(rawHost, "http://") || strings.HasPrefix(rawHost, "https://") ||
 		strings.HasPrefix(rawHost, "clickhouse://") || strings.HasPrefix(rawHost, "mongodb://") ||
 		strings.HasPrefix(rawHost, "mongodb+srv://") || strings.HasPrefix(rawHost, "postgres://") ||
@@ -775,20 +746,107 @@ func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 	return remoteHost, remotePort
 }
 
+var mongoURISecretPattern = regexp.MustCompile(`(?i)((?:mongodb(?:\+srv)?|https?)://[^:@/\s]*:)([^@/\s]+)(@)`)
+
+func redactMongoURI(s string) string {
+	return mongoURISecretPattern.ReplaceAllString(s, `${1}***${3}`)
+}
+
+func parseMongoFirstHostPort(hosts []string) (string, int) {
+	if len(hosts) == 0 {
+		return "", 0
+	}
+	first := strings.TrimSpace(hosts[0])
+	if h, pStr, err := net.SplitHostPort(first); err == nil {
+		p, _ := strconv.Atoi(pStr)
+		return h, p
+	}
+	return strings.Trim(first, "[]"), 0
+}
+
 type mongoConnectionOptions struct {
-	AuthSource            string `json:"authSource"`
-	AuthMechanism         string `json:"authMechanism"`
-	ReplicaSet            string `json:"replicaSet"`
-	DirectConnection      bool   `json:"directConnection"`
-	ReadPreference        string `json:"readPreference"`
-	LegacyAuthSource      string `json:"mongoAuthSource"`
-	LegacyAuthMechanism   string `json:"mongoAuthMechanism"`
-	LegacyReplicaSet      string `json:"mongoReplicaSet"`
-	LegacyDirect          bool   `json:"mongoDirectConnection"`
-	LegacyReadPreference  string `json:"mongoReadPreference"`
+	AuthSource           string `json:"authSource"`
+	AuthMechanism        string `json:"authMechanism"`
+	ReplicaSet           string `json:"replicaSet"`
+	DirectConnection     *bool  `json:"directConnection"`
+	ReadPreference       string `json:"readPreference"`
+	LegacyAuthSource     string `json:"mongoAuthSource"`
+	LegacyAuthMechanism  string `json:"mongoAuthMechanism"`
+	LegacyReplicaSet     string `json:"mongoReplicaSet"`
+	LegacyDirect         *bool  `json:"mongoDirectConnection"`
+	LegacyReadPreference string `json:"mongoReadPreference"`
+}
+
+func buildMSSQLDSN(cfg store.ConnectionConfig, host string, port int) string {
+	if port <= 0 {
+		port = 1433
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	dbName := strings.TrimSpace(cfg.DatabaseName)
+	if dbName == "" {
+		dbName = "master"
+	}
+
+	u := &url.URL{
+		Scheme: "sqlserver",
+		Host:   fmt.Sprintf("%s:%d", host, port),
+	}
+	if cfg.Username != "" || cfg.Password != "" {
+		u.User = url.UserPassword(cfg.Username, cfg.Password)
+	}
+	q := u.Query()
+	q.Set("database", dbName)
+	if cfg.IsReadOnly {
+		q.Set("ApplicationIntent", "ReadOnly")
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.SSLMode)) {
+	case "require", "required", "prefer", "preferred":
+		q.Set("encrypt", "true")
+		q.Set("trustservercertificate", "true")
+	case "verify-ca":
+		q.Set("encrypt", "true")
+		q.Set("trustservercertificate", "false")
+		if cfg.SSLCAPath != "" {
+			q.Set("certificate", cfg.SSLCAPath)
+		}
+	case "verify-full", "verify-identity":
+		q.Set("encrypt", "true")
+		q.Set("trustservercertificate", "false")
+		if cfg.SSLCAPath != "" {
+			q.Set("certificate", cfg.SSLCAPath)
+		}
+		if cfg.SSHEnabled && strings.TrimSpace(cfg.Host) != "" {
+			q.Set("hostNameInCertificate", strings.TrimSpace(cfg.Host))
+		}
+	case "strict":
+		q.Set("encrypt", "strict")
+		q.Set("trustservercertificate", "false")
+	default:
+		q.Set("encrypt", "false")
+	}
+
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver.DatabaseDriver, error) {
+	finalURI, clientOpts, err := buildMongoConnectionSpec(cfg, host, port)
+	if err != nil {
+		return nil, err
+	}
+
+	drv, err := mongodb.NewMongoDBDriverWithOptions(finalURI, clientOpts)
+	if err != nil {
+		return nil, fmt.Errorf("%s", redactMongoURI(err.Error()))
+	}
+	drv.SetReadOnly(cfg.IsReadOnly)
+	return drv, nil
+}
+
+func buildMongoConnectionSpec(cfg store.ConnectionConfig, host string, port int) (string, *mongoopts.ClientOptions, error) {
 	var mOpts mongoConnectionOptions
 	if strings.TrimSpace(cfg.OptionsJSON) != "" {
 		_ = json.Unmarshal([]byte(cfg.OptionsJSON), &mOpts)
@@ -801,7 +859,7 @@ func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver
 		if mOpts.ReplicaSet == "" {
 			mOpts.ReplicaSet = mOpts.LegacyReplicaSet
 		}
-		if !mOpts.DirectConnection {
+		if mOpts.DirectConnection == nil {
 			mOpts.DirectConnection = mOpts.LegacyDirect
 		}
 		if mOpts.ReadPreference == "" {
@@ -810,42 +868,101 @@ func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver
 	}
 
 	rawConn := strings.TrimSpace(cfg.Host)
+	clientOpts := mongoopts.Client()
+	var cs *connstring.ConnString
 	origHostname := ""
 	var finalURI string
+	var effectiveAuthMech string
 
 	if strings.HasPrefix(rawConn, "mongodb://") || strings.HasPrefix(rawConn, "mongodb+srv://") {
-		u, err := url.Parse(rawConn)
+		parsedCS, err := connstring.ParseAndValidate(rawConn)
 		if err != nil {
-			return nil, fmt.Errorf("invalid MongoDB URI: %w", err)
+			return "", nil, fmt.Errorf("invalid MongoDB URI: %s", redactMongoURI(err.Error()))
 		}
-		origHostname = u.Hostname()
+		cs = parsedCS
+		origHostname, _ = parseMongoFirstHostPort(cs.Hosts)
+
+		// Extract the authority host segment so multi-host URIs (host1:27017,host2:27018)
+		// don't trip net/url.Parse's single-host port check.
+		schemeEnd := strings.Index(rawConn, "://") + 3
+		authEnd := len(rawConn)
+		if slashIdx := strings.IndexAny(rawConn[schemeEnd:], "/?"); slashIdx >= 0 {
+			authEnd = schemeEnd + slashIdx
+		}
+		hostStart := schemeEnd
+		if atIdx := strings.LastIndexByte(rawConn[schemeEnd:authEnd], '@'); atIdx >= 0 {
+			hostStart = schemeEnd + atIdx + 1
+		}
+		origHostsSegment := rawConn[hostStart:authEnd]
+		targetHostsSegment := origHostsSegment
+
 		if cfg.SSHEnabled {
 			if strings.HasPrefix(rawConn, "mongodb+srv://") {
-				return nil, fmt.Errorf("SSH tunnel cannot be used with mongodb+srv:// SRV URIs; use a direct mongodb:// host:port")
+				return "", nil, errors.New("SSH tunnel cannot be used with mongodb+srv:// SRV URIs; use a direct mongodb:// host:port")
 			}
-			u.Host = net.JoinHostPort(host, strconv.Itoa(port))
-			q := u.Query()
-			q.Set("directConnection", "true")
-			u.RawQuery = q.Encode()
+			if port <= 0 {
+				port = 27017
+			}
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			targetHostsSegment = net.JoinHostPort(host, strconv.Itoa(port))
 		}
-		if (u.User == nil) && (cfg.Username != "" || cfg.Password != "") {
+
+		const placeholderHost = "placeholder.local:27017"
+		parseableURI := rawConn[:hostStart] + placeholderHost + rawConn[authEnd:]
+		u, err := url.Parse(parseableURI)
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid MongoDB URI: %s", redactMongoURI(err.Error()))
+		}
+
+		effectiveAuthMech = strings.ToUpper(strings.TrimSpace(cs.AuthMechanism))
+		if effectiveAuthMech == "" {
+			effectiveAuthMech = strings.ToUpper(strings.TrimSpace(mOpts.AuthMechanism))
+		}
+
+		if effectiveAuthMech == "MONGODB-X509" {
+			if u.User != nil {
+				if uname := u.User.Username(); uname != "" {
+					u.User = url.User(uname)
+				} else {
+					u.User = nil
+				}
+			} else if cfg.Username != "" {
+				u.User = url.User(cfg.Username)
+			}
+		} else if u.User == nil && (cfg.Username != "" || cfg.Password != "") {
 			u.User = url.UserPassword(cfg.Username, cfg.Password)
 		}
+
 		q := u.Query()
-		if mOpts.AuthSource != "" {
-			q.Set("authSource", mOpts.AuthSource)
+		if cs.AuthMechanism == "" && strings.TrimSpace(mOpts.AuthMechanism) != "" {
+			q.Set("authMechanism", strings.TrimSpace(mOpts.AuthMechanism))
 		}
-		if mOpts.AuthMechanism != "" {
-			q.Set("authMechanism", mOpts.AuthMechanism)
+		if effectiveAuthMech == "MONGODB-X509" {
+			q.Set("authSource", "$external")
+		} else if !cs.AuthSourceSet {
+			authSrc := strings.TrimSpace(mOpts.AuthSource)
+			if authSrc == "" && (effectiveAuthMech == "PLAIN" || effectiveAuthMech == "MONGODB-AWS" || effectiveAuthMech == "GSSAPI" || effectiveAuthMech == "MONGODB-OIDC") {
+				authSrc = "$external"
+			}
+			if authSrc != "" {
+				q.Set("authSource", authSrc)
+			}
 		}
-		if mOpts.ReplicaSet != "" {
-			q.Set("replicaSet", mOpts.ReplicaSet)
+		if cs.ReplicaSet == "" && strings.TrimSpace(mOpts.ReplicaSet) != "" {
+			q.Set("replicaSet", strings.TrimSpace(mOpts.ReplicaSet))
 		}
-		if mOpts.DirectConnection {
+		directDisabled := (cs.DirectConnectionSet && !cs.DirectConnection) || (mOpts.DirectConnection != nil && !*mOpts.DirectConnection)
+		if cfg.SSHEnabled && !directDisabled {
 			q.Set("directConnection", "true")
+			clientOpts.SetDirect(true)
+		} else if !cs.DirectConnectionSet && mOpts.DirectConnection != nil {
+			q.Set("directConnection", strconv.FormatBool(*mOpts.DirectConnection))
+			clientOpts.SetDirect(*mOpts.DirectConnection)
 		}
 		u.RawQuery = q.Encode()
-		finalURI = u.String()
+		finalURI = strings.Replace(u.String(), placeholderHost, targetHostsSegment, 1)
 	} else {
 		if port <= 0 {
 			port = 27017
@@ -861,63 +978,94 @@ func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver
 
 		u := &url.URL{
 			Scheme: "mongodb",
-			Host:   fmt.Sprintf("%s:%d", host, port),
+			Host:   net.JoinHostPort(host, strconv.Itoa(port)),
 			Path:   "/" + dbName,
 		}
-		if cfg.Username != "" || cfg.Password != "" {
+		effectiveAuthMech = strings.ToUpper(strings.TrimSpace(mOpts.AuthMechanism))
+		if effectiveAuthMech == "MONGODB-X509" {
+			if cfg.Username != "" {
+				u.User = url.User(cfg.Username)
+			}
+		} else if cfg.Username != "" || cfg.Password != "" {
 			u.User = url.UserPassword(cfg.Username, cfg.Password)
 		}
+
 		q := u.Query()
-		if cfg.Username != "" {
-			authSrc := mOpts.AuthSource
+		if strings.TrimSpace(mOpts.AuthMechanism) != "" {
+			q.Set("authMechanism", strings.TrimSpace(mOpts.AuthMechanism))
+		}
+		authSrc := strings.TrimSpace(mOpts.AuthSource)
+		switch effectiveAuthMech {
+		case "MONGODB-X509":
+			q.Set("authSource", "$external")
+		case "PLAIN", "MONGODB-AWS", "GSSAPI", "MONGODB-OIDC":
 			if authSrc == "" {
-				authSrc = "admin"
+				authSrc = "$external"
 			}
 			q.Set("authSource", authSrc)
+		default:
+			if cfg.Username != "" {
+				if authSrc == "" {
+					authSrc = "admin"
+				}
+				q.Set("authSource", authSrc)
+			} else if authSrc != "" {
+				q.Set("authSource", authSrc)
+			}
 		}
-		if mOpts.AuthMechanism != "" {
-			q.Set("authMechanism", mOpts.AuthMechanism)
+		if strings.TrimSpace(mOpts.ReplicaSet) != "" {
+			q.Set("replicaSet", strings.TrimSpace(mOpts.ReplicaSet))
 		}
-		if mOpts.ReplicaSet != "" {
-			q.Set("replicaSet", mOpts.ReplicaSet)
-		}
-		if mOpts.DirectConnection || cfg.SSHEnabled {
+		directDisabled := mOpts.DirectConnection != nil && !*mOpts.DirectConnection
+		if (cfg.SSHEnabled && !directDisabled) || (mOpts.DirectConnection != nil && *mOpts.DirectConnection) {
 			q.Set("directConnection", "true")
+			clientOpts.SetDirect(true)
+		} else if mOpts.DirectConnection != nil && !*mOpts.DirectConnection {
+			q.Set("directConnection", "false")
+			clientOpts.SetDirect(false)
 		}
 		u.RawQuery = q.Encode()
 		finalURI = u.String()
 	}
 
-	clientOpts := mongoopts.Client()
+	if effectiveAuthMech == "MONGODB-X509" {
+		x509User := cfg.Username
+		if cs != nil && cs.UsernameSet {
+			x509User = cs.Username
+		}
+		clientOpts.SetAuth(mongoopts.Credential{
+			AuthMechanism: "MONGODB-X509",
+			AuthSource:    "$external",
+			Username:      x509User,
+		})
+	}
+
 	if cfg.SSLMode != "" && cfg.SSLMode != "disable" {
 		tlsCfg, tlsErr := buildHTTPDriverTLSConfig(cfg, "https://"+origHostname, origHostname)
 		if tlsErr != nil {
-			return nil, tlsErr
+			return "", nil, fmt.Errorf("%s", redactMongoURI(tlsErr.Error()))
 		}
 		if tlsCfg != nil {
 			clientOpts.SetTLSConfig(tlsCfg)
 		}
 	}
 
-	switch strings.ToLower(strings.TrimSpace(mOpts.ReadPreference)) {
-	case "primary":
-		clientOpts.SetReadPreference(readpref.Primary())
-	case "primarypreferred":
-		clientOpts.SetReadPreference(readpref.PrimaryPreferred())
-	case "secondary":
-		clientOpts.SetReadPreference(readpref.Secondary())
-	case "secondarypreferred":
-		clientOpts.SetReadPreference(readpref.SecondaryPreferred())
-	case "nearest":
-		clientOpts.SetReadPreference(readpref.Nearest())
+	if cs == nil || strings.TrimSpace(cs.ReadPreference) == "" {
+		switch strings.ToLower(strings.TrimSpace(mOpts.ReadPreference)) {
+		case "primary":
+			clientOpts.SetReadPreference(readpref.Primary())
+		case "primarypreferred":
+			clientOpts.SetReadPreference(readpref.PrimaryPreferred())
+		case "secondary":
+			clientOpts.SetReadPreference(readpref.Secondary())
+		case "secondarypreferred":
+			clientOpts.SetReadPreference(readpref.SecondaryPreferred())
+		case "nearest":
+			clientOpts.SetReadPreference(readpref.Nearest())
+		}
 	}
 
-	drv, err := mongodb.NewMongoDBDriverWithOptions(finalURI, clientOpts)
-	if err != nil {
-		return nil, err
-	}
-	drv.SetReadOnly(cfg.IsReadOnly)
-	return drv, nil
+	return finalURI, clientOpts, nil
 }
 
 func decodeElasticCloudID(raw string) (string, bool) {

@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1029,8 +1031,11 @@ func (p *PostgresDriver) Execute(ctx context.Context, req driver.QueryRequest) (
 	}
 
 	res, execErr := driver.ExecuteStatementsWithDialect(ctx, conn, req, "postgres")
-	if res != nil && sessionReset {
-		res.SessionReset = true
+	if res != nil {
+		normalizePGQueryResult(res)
+		if sessionReset {
+			res.SessionReset = true
+		}
 	}
 	return res, execErr
 }
@@ -1091,7 +1096,10 @@ func (p *PostgresDriver) StreamQuery(ctx context.Context, req driver.QueryReques
 		}()
 	}
 
-	return driver.StreamQueryWithDialect(ctx, conn, req, "postgres", onRow)
+	return driver.StreamQueryWithDialect(ctx, conn, req, "postgres", func(cols []driver.ColumnMeta, row []any) error {
+		normalizePGResultRow(cols, row)
+		return onRow(cols, row)
+	})
 }
 
 // setSchemaSearchPath prepends schema to the existing session search_path without dropping
@@ -1183,6 +1191,127 @@ func (p *PostgresDriver) GenerateDMLPreview(database, schema, table string, chan
 	return statements, nil
 }
 
+// InsertOptions controls PostgreSQL-specific INSERT clauses for batch imports.
+type InsertOptions struct {
+	OnConflictDoNothing   bool
+	OverridingSystemValue bool
+}
+
+const insertBatchSize = 100
+const maxPGParams = 65535
+
+// buildInsertBatchStmt builds a parameterized multi-row INSERT statement for consecutive
+// homogeneous "insert" RowChanges starting at startIdx, returning the SQL, bound values,
+// and the exclusive end index of the batch.
+func buildInsertBatchStmt(prefix string, changes []driver.RowChange, startIdx, maxBatch int, opts InsertOptions) (string, []any, int) {
+	c := changes[startIdx]
+	cols := sortedKeys(c.Changes)
+	if len(cols) == 0 {
+		stmt := fmt.Sprintf(`INSERT INTO %s DEFAULT VALUES`, prefix)
+		if opts.OnConflictDoNothing {
+			stmt += " ON CONFLICT DO NOTHING"
+		}
+		return stmt, nil, startIdx + 1
+	}
+
+	batchEnd := startIdx + 1
+	for batchEnd < len(changes) && (batchEnd-startIdx) < maxBatch {
+		if (batchEnd-startIdx+1)*len(cols) > maxPGParams {
+			break
+		}
+		next := changes[batchEnd]
+		if next.Type != "insert" {
+			break
+		}
+		nextCols := sortedKeys(next.Changes)
+		if len(nextCols) != len(cols) {
+			break
+		}
+		same := true
+		for k := range cols {
+			if cols[k] != nextCols[k] {
+				same = false
+				break
+			}
+		}
+		if !same {
+			break
+		}
+		batchEnd++
+	}
+
+	qCols := make([]string, len(cols))
+	for k, col := range cols {
+		qCols[k] = quoteIdent(col)
+	}
+	tupleStrs := make([]string, 0, batchEnd-startIdx)
+	vals := make([]any, 0, (batchEnd-startIdx)*len(cols))
+	paramIdx := 1
+	for b := startIdx; b < batchEnd; b++ {
+		rowChanges := changes[b].Changes
+		placeholders := make([]string, len(cols))
+		for k, col := range cols {
+			placeholders[k] = fmt.Sprintf("$%d", paramIdx)
+			vals = append(vals, rowChanges[col])
+			paramIdx++
+		}
+		tupleStrs = append(tupleStrs, "("+strings.Join(placeholders, ", ")+")")
+	}
+
+	overriding := ""
+	if opts.OverridingSystemValue {
+		overriding = " OVERRIDING SYSTEM VALUE"
+	}
+	onConflict := ""
+	if opts.OnConflictDoNothing {
+		onConflict = " ON CONFLICT DO NOTHING"
+	}
+	stmt := fmt.Sprintf(`INSERT INTO %s (%s)%s VALUES %s%s`, prefix, strings.Join(qCols, ", "), overriding, strings.Join(tupleStrs, ", "), onConflict)
+	return stmt, vals, batchEnd
+}
+
+// InsertRows executes parameterized batch INSERT statements for the given changes
+// inside a single transaction, optionally applying OVERRIDING SYSTEM VALUE and
+// ON CONFLICT DO NOTHING.
+func (p *PostgresDriver) InsertRows(ctx context.Context, database, schema, table string, changes []driver.RowChange, opts InsertOptions) (int64, error) {
+	if len(changes) == 0 {
+		return 0, nil
+	}
+	for i, c := range changes {
+		if c.Type != "insert" {
+			return 0, fmt.Errorf("InsertRows only supports insert changes, got %q at index %d", c.Type, i)
+		}
+	}
+
+	db, err := p.dbFor(database)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	prefix := qualifiedName(schema, table)
+	var totalAffected int64
+	for i := 0; i < len(changes); {
+		stmt, vals, nextIdx := buildInsertBatchStmt(prefix, changes, i, insertBatchSize, opts)
+		res, err := tx.ExecContext(ctx, stmt, vals...)
+		if err != nil {
+			return 0, err
+		}
+		ra, _ := res.RowsAffected()
+		totalAffected += ra
+		i = nextIdx
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return totalAffected, nil
+}
+
 func (p *PostgresDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
 	db, err := p.dbFor(database)
 	if err != nil {
@@ -1197,72 +1326,18 @@ func (p *PostgresDriver) ApplyChanges(ctx context.Context, database, schema, tab
 	prefix := qualifiedName(schema, table)
 
 	var totalAffected int64
-	const insertBatchSize = 100
 	for i := 0; i < len(changes); i++ {
 		c := changes[i]
 		switch c.Type {
 		case "insert":
-			cols := sortedKeys(c.Changes)
-			if len(cols) == 0 {
-				stmt := fmt.Sprintf(`INSERT INTO %s DEFAULT VALUES`, prefix)
-				res, err := tx.ExecContext(ctx, stmt)
-				if err != nil {
-					return 0, err
-				}
-				ra, _ := res.RowsAffected()
-				totalAffected += ra
-				continue
-			}
-
-			// Batch consecutive homogeneous INSERTs for remote/SSH performance
-			batchEnd := i + 1
-			for batchEnd < len(changes) && (batchEnd-i) < insertBatchSize {
-				next := changes[batchEnd]
-				if next.Type != "insert" {
-					break
-				}
-				nextCols := sortedKeys(next.Changes)
-				if len(nextCols) != len(cols) {
-					break
-				}
-				same := true
-				for k := range cols {
-					if cols[k] != nextCols[k] {
-						same = false
-						break
-					}
-				}
-				if !same {
-					break
-				}
-				batchEnd++
-			}
-
-			qCols := make([]string, len(cols))
-			for k, col := range cols {
-				qCols[k] = quoteIdent(col)
-			}
-			var tupleStrs []string
-			var vals []any
-			paramIdx := 1
-			for b := i; b < batchEnd; b++ {
-				rowChanges := changes[b].Changes
-				placeholders := make([]string, len(cols))
-				for k, col := range cols {
-					placeholders[k] = fmt.Sprintf("$%d", paramIdx)
-					vals = append(vals, rowChanges[col])
-					paramIdx++
-				}
-				tupleStrs = append(tupleStrs, "("+strings.Join(placeholders, ", ")+")")
-			}
-			stmt := fmt.Sprintf(`INSERT INTO %s (%s) VALUES %s`, prefix, strings.Join(qCols, ", "), strings.Join(tupleStrs, ", "))
+			stmt, vals, nextIdx := buildInsertBatchStmt(prefix, changes, i, insertBatchSize, InsertOptions{})
 			res, err := tx.ExecContext(ctx, stmt, vals...)
 			if err != nil {
 				return 0, err
 			}
 			ra, _ := res.RowsAffected()
 			totalAffected += ra
-			i = batchEnd - 1
+			i = nextIdx - 1
 		case "update":
 			if len(c.PrimaryKey) == 0 {
 				return 0, fmt.Errorf("cannot update row without primary key")
@@ -1330,6 +1405,28 @@ func (p *PostgresDriver) ApplyChanges(ctx context.Context, database, schema, tab
 	return totalAffected, nil
 }
 
+func formatStringSQLVal(s string) string {
+	if strings.Contains(s, `\`) {
+		escaped := strings.ReplaceAll(s, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, "'", "''")
+		return "E'" + escaped + "'"
+	}
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func formatFloatSQLVal(f float64) (string, bool) {
+	if math.IsNaN(f) {
+		return "'NaN'", true
+	}
+	if math.IsInf(f, 1) {
+		return "'Infinity'", true
+	}
+	if math.IsInf(f, -1) {
+		return "'-Infinity'", true
+	}
+	return "", false
+}
+
 func formatSQLVal(v any) string {
 	if v == nil {
 		return "NULL"
@@ -1340,20 +1437,91 @@ func formatSQLVal(v any) string {
 			return "TRUE"
 		}
 		return "FALSE"
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return fmt.Sprintf("%v", val)
+	case float32:
+		if special, ok := formatFloatSQLVal(float64(val)); ok {
+			return special
+		}
+		return strconv.FormatFloat(float64(val), 'g', -1, 32)
+	case float64:
+		if special, ok := formatFloatSQLVal(val); ok {
+			return special
+		}
 		return fmt.Sprintf("%v", val)
 	case []byte:
 		return fmt.Sprintf("'\\x%s'::bytea", hex.EncodeToString(val))
 	case time.Time:
 		return "'" + val.Format("2006-01-02 15:04:05.999999Z07:00") + "'"
 	case string:
-		return "'" + strings.ReplaceAll(val, "'", "''") + "'"
+		return formatStringSQLVal(val)
 	case map[string]any, []any:
 		if b, err := json.Marshal(val); err == nil {
-			return "'" + strings.ReplaceAll(string(b), "'", "''") + "'"
+			return formatStringSQLVal(string(b))
 		}
-		return "'" + strings.ReplaceAll(fmt.Sprintf("%v", val), "'", "''") + "'"
+		return formatStringSQLVal(fmt.Sprintf("%v", val))
 	default:
-		return "'" + strings.ReplaceAll(fmt.Sprintf("%v", val), "'", "''") + "'"
+		return formatStringSQLVal(fmt.Sprintf("%v", val))
+	}
+}
+
+// normalizePGFloatValue rounds float4/real values (returned by pgx stdlib as float64(float32))
+// back to their shortest float32 decimal representation so 0.1::real displays as 0.1 instead of
+// 0.10000000149011612, and converts IEEE-754 NaN/Infinity values to JSON-safe strings.
+func normalizePGFloatValue(v any, dataType string) any {
+	switch val := v.(type) {
+	case float32:
+		if math.IsNaN(float64(val)) {
+			return "NaN"
+		}
+		if math.IsInf(float64(val), 1) {
+			return "Infinity"
+		}
+		if math.IsInf(float64(val), -1) {
+			return "-Infinity"
+		}
+		if g, err := strconv.ParseFloat(strconv.FormatFloat(float64(val), 'g', -1, 32), 64); err == nil {
+			return g
+		}
+		return float64(val)
+	case float64:
+		if math.IsNaN(val) {
+			return "NaN"
+		}
+		if math.IsInf(val, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(val, -1) {
+			return "-Infinity"
+		}
+		if strings.EqualFold(dataType, "FLOAT4") || strings.EqualFold(dataType, "REAL") {
+			if g, err := strconv.ParseFloat(strconv.FormatFloat(val, 'g', -1, 32), 64); err == nil {
+				return g
+			}
+		}
+	}
+	return v
+}
+
+func normalizePGResultRow(cols []driver.ColumnMeta, row []any) {
+	for i := range row {
+		if i >= len(cols) {
+			break
+		}
+		row[i] = normalizePGFloatValue(row[i], cols[i].DataType)
+	}
+}
+
+func normalizePGQueryResult(res *driver.QueryResult) {
+	if res == nil {
+		return
+	}
+	for _, row := range res.Rows {
+		normalizePGResultRow(res.Columns, row)
+	}
+	for i := range res.Results {
+		for _, row := range res.Results[i].Rows {
+			normalizePGResultRow(res.Results[i].Columns, row)
+		}
 	}
 }

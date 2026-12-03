@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Trash2, AlertTriangle } from 'lucide-react';
 import { QueryService } from '../../../bindings/dhub/internal/services';
 import { alertSuccess, alertError } from '../../stores/useAlertStore';
@@ -21,7 +21,15 @@ export const RedisFlushModal: React.FC<RedisFlushModalProps> = ({
   onSuccess,
 }) => {
   const [confirmText, setConfirmText] = useState('');
+  const [flushAsync, setFlushAsync] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setConfirmText('');
+      setFlushAsync(true);
+    }
+  }, [isOpen, database, mode]);
 
   if (!isOpen) return null;
 
@@ -34,7 +42,8 @@ export const RedisFlushModal: React.FC<RedisFlushModalProps> = ({
 
     setIsSubmitting(true);
     try {
-      const sql = mode === 'FLUSHALL' ? 'FLUSHALL' : 'FLUSHDB';
+      const baseCmd = mode === 'FLUSHALL' ? 'FLUSHALL' : 'FLUSHDB';
+      const sql = flushAsync ? `${baseCmd} ASYNC` : baseCmd;
       const res = await QueryService.ExecuteQuery({
         executionId: 'flush-' + Date.now(),
         connectionId,
@@ -117,6 +126,16 @@ export const RedisFlushModal: React.FC<RedisFlushModalProps> = ({
               className="w-full bg-[#101115] border border-[#2b2e3a] focus:border-rose-500 px-3 py-1.5 text-xs text-white outline-none rounded-lg font-mono"
             />
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={flushAsync}
+              onChange={(e) => setFlushAsync(e.target.checked)}
+              className="rounded border-[#2b2e3a] bg-[#101115] text-rose-500 focus:ring-0"
+            />
+            <span>Flush asynchronously (ASYNC — non-blocking, recommended)</span>
+          </label>
 
           {/* Footer */}
           <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[#272932]">

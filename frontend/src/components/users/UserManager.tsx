@@ -24,6 +24,7 @@ import { MongoUserManagerPanel } from './MongoUserManagerPanel';
 import { QueryService } from '../../../bindings/dhub/internal/services';
 import { useConnectionStore } from '../../stores/useConnectionStore';
 import { quoteMySqlAccount, quoteMySqlString, quoteSqlIdentifier } from '../../utils/sqlIdentifier';
+import { quoteRedisArg } from '../../utils/redisQuote';
 import { alertSuccess, alertError, alertWarning, confirmDialog } from '../../stores/useAlertStore';
 
 interface UserManagerProps {
@@ -36,6 +37,8 @@ interface DatabaseUser {
   host?: string;
   isLocked?: boolean;
   plugin?: string;
+  storage?: string;
+  defaultRolesAll?: boolean;
   isSuperuser?: boolean;
   canLogin?: boolean;
   canCreateDb?: boolean;
@@ -86,6 +89,35 @@ const POSTGRES_OBJECT_PRIVILEGES = [
   'REFERENCES',
   'TRIGGER',
 ];
+
+const CLICKHOUSE_PRIVILEGES = [
+  'SELECT',
+  'INSERT',
+  'ALTER',
+  'CREATE',
+  'DROP',
+  'TRUNCATE',
+  'OPTIMIZE',
+  'SHOW',
+  'KILL QUERY',
+  'ACCESS MANAGEMENT',
+  'SYSTEM',
+  'dictGet',
+  'ALL',
+];
+
+async function buildClickHouseSha256AuthClause(password: string): Promise<string> {
+  const saltBytes = new Uint8Array(32);
+  crypto.getRandomValues(saltBytes);
+  const saltHex = Array.from(saltBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+  const data = new TextEncoder().encode(`${password}${saltHex}`);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashBytes = new Uint8Array(hashBuffer);
+  const hashHex = Array.from(hashBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+  return ` IDENTIFIED WITH sha256_hash BY '${hashHex}' SALT '${saltHex}'`;
+}
 
 function generateSecurePassword(length = 16): string {
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+-=';
@@ -158,6 +190,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
     rawGrants: string[];
     isLoadingGrants: boolean;
     dbScope: string;
+    chTableScope: string;
     selectedPrivileges: string[];
     withGrantOption: boolean;
     // Postgres specific
@@ -172,6 +205,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
     rawGrants: [],
     isLoadingGrants: false,
     dbScope: '*.*',
+    chTableScope: '',
     selectedPrivileges: [],
     withGrantOption: false,
     pgSuperuser: false,
@@ -352,7 +386,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
           connectionId: connection.id,
           database: targetDb,
           schema: targetSchema,
-          sql: `SELECT name, auth_type FROM system.users ORDER BY name;`,
+          sql: `SELECT name, toString(auth_type), storage, default_roles_all FROM system.users ORDER BY name;`,
           limit: 500,
           offset: 0,
         } as any);
@@ -361,6 +395,8 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
           const parsed: DatabaseUser[] = (res.rows as any[]).filter(Boolean).map((r: any) => ({
             username: String(r[0] ?? ''),
             plugin: r[1] ? String(r[1]) : undefined,
+            storage: r[2] ? String(r[2]) : undefined,
+            defaultRolesAll: Boolean(r[3]),
             canLogin: true,
           }));
           setUsers(parsed);
@@ -655,7 +691,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         alertSuccess(`SQL Server login/user [${uname}] created successfully.`, 'User Created');
       } else if (connection.driver === 'clickhouse') {
         const chUser = quoteSqlIdentifier('clickhouse', uname);
-        const passClause = createModal.password ? ` IDENTIFIED BY ${quoteMySqlString(createModal.password)}` : '';
+        const passClause = createModal.password ? await buildClickHouseSha256AuthClause(createModal.password) : '';
         let fullSql = `CREATE USER IF NOT EXISTS ${chUser}${passClause};`;
         if (createModal.preset === 'admin') {
           fullSql += ` GRANT ALL ON *.* TO ${chUser} WITH GRANT OPTION;`;
@@ -676,14 +712,19 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         } as any);
         alertSuccess(`ClickHouse user "${uname}" created successfully.`, 'User Created');
       } else if (connection.driver === 'redis') {
-        const safePass = createModal.password ? `>${createModal.password}` : 'nopass';
+        if (!uname || /[\s\0]/.test(uname)) {
+          alertError('Redis ACL username cannot be empty or contain whitespace or null bytes.', 'Invalid Username');
+          setCreateModal((prev) => ({ ...prev, isExecuting: false }));
+          return;
+        }
+        const safePass = createModal.password ? quoteRedisArg(`>${createModal.password}`) : 'nopass';
         const perm =
           createModal.preset === 'admin'
             ? '+@all'
             : createModal.preset === 'readonly'
             ? '+@read -@write'
             : '+@read +@write';
-        const fullSql = `ACL SETUSER ${uname} on ${safePass} ~* ${perm}`;
+        const fullSql = `ACL SETUSER ${quoteRedisArg(uname)} on ${safePass} ~* &* ${perm}`;
         await QueryService.ExecuteQuery({
           executionId: execId,
           skipHistory: true,
@@ -708,6 +749,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
   // Open Permission Modal
   const handleOpenPermissionModal = async (u: DatabaseUser) => {
     if (!connection) return;
+    if (connection.driver === 'clickhouse' && u.storage?.toLowerCase().includes('xml')) {
+      alertWarning(
+        `User "${u.username}" is defined in users.xml (read-only storage) and cannot be modified via SQL.`,
+        'Read-Only User'
+      );
+      return;
+    }
 
     setPermissionModal({
       isOpen: true,
@@ -715,6 +763,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       rawGrants: [],
       isLoadingGrants: true,
       dbScope: '*.*',
+      chTableScope: '',
       selectedPrivileges: [],
       withGrantOption: false,
       pgSuperuser: !!u.isSuperuser,
@@ -793,6 +842,52 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         console.warn('Could not load PostgreSQL grants:', err);
         setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
       }
+    } else if (connection.driver === 'clickhouse') {
+      try {
+        const targetDb = connection.databaseName || 'default';
+        const res = await QueryService.ExecuteQuery({
+          executionId: `grants-${Date.now()}`,
+          skipHistory: true,
+          connectionId: connection.id,
+          database: targetDb,
+          schema: 'default',
+          sql: `SHOW GRANTS FOR ${quoteSqlIdentifier('clickhouse', u.username)};`,
+          limit: 100,
+          offset: 0,
+        } as any);
+
+        const grants = ((res?.rows || []) as any[]).filter(Boolean).map((r: any) => String(r[0] ?? ''));
+        const upperGrants = grants.map((g) => g.toUpperCase());
+        const hasAll = upperGrants.some((g) => /\bGRANT\s+ALL(\s+PRIVILEGES)?\s+ON\b/.test(g));
+        const detectedPrivs: string[] = [];
+
+        if (hasAll) {
+          detectedPrivs.push('ALL');
+        } else {
+          CLICKHOUSE_PRIVILEGES.forEach((p) => {
+            if (p !== 'ALL') {
+              const escaped = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const re = new RegExp(`\\b${escaped}\\b`, 'i');
+              if (grants.some((g) => re.test(g))) {
+                detectedPrivs.push(p);
+              }
+            }
+          });
+        }
+
+        const withGrant = upperGrants.some((g) => g.includes('WITH GRANT OPTION'));
+
+        setPermissionModal((prev) => ({
+          ...prev,
+          rawGrants: grants,
+          selectedPrivileges: detectedPrivs,
+          withGrantOption: withGrant,
+          isLoadingGrants: false,
+        }));
+      } catch (err: any) {
+        console.warn('Could not load ClickHouse grants:', err);
+        setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
+      }
     } else {
       setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
     }
@@ -802,13 +897,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
   const handleTogglePrivilege = (priv: string) => {
     setPermissionModal((prev) => {
       const current = prev.selectedPrivileges;
-      if (priv === 'ALL PRIVILEGES') {
+      if (priv === 'ALL PRIVILEGES' || priv === 'ALL') {
         return {
           ...prev,
-          selectedPrivileges: current.includes('ALL PRIVILEGES') ? [] : ['ALL PRIVILEGES'],
+          selectedPrivileges: current.includes(priv) ? [] : [priv],
         };
       }
-      const withoutAll = current.filter((p) => p !== 'ALL PRIVILEGES');
+      const withoutAll = current.filter((p) => p !== 'ALL PRIVILEGES' && p !== 'ALL');
       if (withoutAll.includes(priv)) {
         return {
           ...prev,
@@ -898,6 +993,38 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         } as any);
 
         alertSuccess(`Permissions updated for role "${user.username}".`, 'Permissions Updated');
+      } else if (connection.driver === 'clickhouse') {
+        const qUser = quoteSqlIdentifier('clickhouse', user.username);
+        const trimmedTable = permissionModal.chTableScope.trim();
+        const scopeSql =
+          dbScope === '*.*'
+            ? '*.*'
+            : trimmedTable
+            ? `${quoteSqlIdentifier('clickhouse', dbScope)}.${quoteSqlIdentifier('clickhouse', trimmedTable)}`
+            : `${quoteSqlIdentifier('clickhouse', dbScope)}.*`;
+
+        let sql = `REVOKE ALL ON ${scopeSql} FROM ${qUser};`;
+        if (selectedPrivileges.length > 0) {
+          const privsSql =
+            selectedPrivileges.includes('ALL') || selectedPrivileges.includes('ALL PRIVILEGES')
+              ? 'ALL'
+              : selectedPrivileges.join(', ');
+          const grantOpt = withGrantOption ? ' WITH GRANT OPTION' : '';
+          sql += ` GRANT ${privsSql} ON ${scopeSql} TO ${qUser}${grantOpt};`;
+        }
+
+        await QueryService.ExecuteQuery({
+          executionId: execId,
+          skipHistory: true,
+          connectionId: connection.id,
+          database: targetDb,
+          schema: 'default',
+          sql,
+          limit: 10,
+          offset: 0,
+        } as any);
+
+        alertSuccess(`Permissions updated for ClickHouse user "${user.username}".`, 'Permissions Updated');
       }
 
       setPermissionModal((prev) => ({ ...prev, isOpen: false, isExecuting: false }));
@@ -944,6 +1071,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
   // Open Password Modal
   const handleOpenPasswordModal = (u: DatabaseUser) => {
+    if (connection?.driver === 'clickhouse' && u.storage?.toLowerCase().includes('xml')) {
+      alertWarning(
+        `User "${u.username}" is defined in users.xml (read-only storage) and cannot have its password changed via SQL.`,
+        'Read-Only User'
+      );
+      return;
+    }
     setPasswordModal({
       isOpen: true,
       user: u,
@@ -982,12 +1116,18 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         sql = `ALTER LOGIN ${mssqlUser} WITH PASSWORD = '${password.replace(/'/g, "''")}';`;
       } else if (connection.driver === 'clickhouse') {
         const chUser = quoteSqlIdentifier('clickhouse', user.username);
-        sql = `ALTER USER ${chUser} IDENTIFIED BY ${quoteMySqlString(password)};`;
+        const authClause = await buildClickHouseSha256AuthClause(password);
+        sql = `ALTER USER ${chUser}${authClause};`;
       } else if (connection.driver === 'oracle') {
         const orclUser = quoteSqlIdentifier('oracle', user.username);
         sql = `ALTER USER ${orclUser} IDENTIFIED BY "${password.replace(/"/g, '""')}"`;
       } else if (connection.driver === 'redis') {
-        sql = `ACL SETUSER ${user.username} >${password}`;
+        if (!user.username || /[\s\0]/.test(user.username)) {
+          alertError('Redis ACL username cannot be empty or contain whitespace or null bytes.', 'Invalid Username');
+          setPasswordModal((prev) => ({ ...prev, isExecuting: false }));
+          return;
+        }
+        sql = `ACL SETUSER ${quoteRedisArg(user.username)} ${quoteRedisArg(`>${password}`)}`;
       }
 
       await QueryService.ExecuteQuery({
@@ -1012,6 +1152,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
   // Delete User
   const handleDeleteUser = async (u: DatabaseUser) => {
     if (!connection) return;
+    if (connection.driver === 'clickhouse' && u.storage?.toLowerCase().includes('xml')) {
+      alertWarning(
+        `User "${u.username}" is defined in users.xml (read-only storage) and cannot be dropped via SQL.`,
+        'Read-Only User'
+      );
+      return;
+    }
     if (connection.driver === 'postgres' && u.username.startsWith('pg_')) {
       alertError(`Cannot drop predefined PostgreSQL system role "${u.username}".`, 'System Role Protected');
       return;
@@ -1045,7 +1192,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
           : connection.driver === 'oracle'
           ? `DROP USER "${u.username.replace(/"/g, '""')}" CASCADE`
           : connection.driver === 'redis'
-          ? `ACL DELUSER ${u.username}`
+          ? `ACL DELUSER ${quoteRedisArg(u.username)}`
           : `DROP ROLE "${u.username.replace(/"/g, '""')}";`;
 
       await QueryService.ExecuteQuery({
@@ -1204,8 +1351,10 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
               <tr className="border-b border-[#272932] bg-[#191a20] text-zinc-400 font-medium">
                 <th className="py-2.5 px-3.5">User</th>
                 {isMySQLLike(connection.driver) && <th className="py-2.5 px-3">Host</th>}
-                <th className="py-2.5 px-3">Roles / Status</th>
-                {isMySQLLike(connection.driver) && <th className="py-2.5 px-3">Plugin</th>}
+                <th className="py-2.5 px-3">{connection.driver === 'clickhouse' ? 'Storage / Roles' : 'Roles / Status'}</th>
+                {(isMySQLLike(connection.driver) || connection.driver === 'clickhouse') && (
+                  <th className="py-2.5 px-3">{isMySQLLike(connection.driver) ? 'Plugin' : 'Auth Type'}</th>
+                )}
                 <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -1228,6 +1377,8 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                   const isCurrent =
                     connection.username &&
                     u.username.toLowerCase() === connection.username.toLowerCase();
+                  const isClickHouseReadOnly =
+                    connection.driver === 'clickhouse' && !!u.storage && u.storage.toLowerCase().includes('xml');
 
                   return (
                     <tr
@@ -1275,6 +1426,31 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                                 <Check className="h-2.5 w-2.5" /> Active
                               </span>
                             )
+                          ) : connection.driver === 'clickhouse' ? (
+                            <>
+                              {u.storage && (
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.2 rounded border ${
+                                    isClickHouseReadOnly
+                                      ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                                      : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                  }`}
+                                  title={
+                                    isClickHouseReadOnly
+                                      ? 'Defined in users.xml (read-only; cannot be altered or dropped via SQL)'
+                                      : `Storage: ${u.storage}`
+                                  }
+                                >
+                                  {isClickHouseReadOnly && <Lock className="h-2.5 w-2.5" />}
+                                  {isClickHouseReadOnly ? `${u.storage} (read-only)` : u.storage}
+                                </span>
+                              )}
+                              {u.defaultRolesAll && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300">
+                                  DEFAULT ROLES ALL
+                                </span>
+                              )}
+                            </>
                           ) : (
                             <>
                               {u.isSuperuser && (
@@ -1302,8 +1478,8 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                         </div>
                       </td>
 
-                      {/* Auth Plugin (MySQL / MariaDB) */}
-                      {isMySQLLike(connection.driver) && (
+                      {/* Auth Plugin / Type (MySQL / MariaDB / ClickHouse) */}
+                      {(isMySQLLike(connection.driver) || connection.driver === 'clickhouse') && (
                         <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-400">
                           {u.plugin || '-'}
                         </td>
@@ -1329,9 +1505,18 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
                           <button
                             type="button"
+                            disabled={isClickHouseReadOnly}
                             onClick={() => handleOpenPermissionModal(u)}
-                            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[#22242c] hover:bg-[#2c303c] text-zinc-300 hover:text-white border border-[#2b2e3b] transition-colors cursor-pointer"
-                            title="Edit Permissions & Roles"
+                            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[#22242c] text-zinc-300 border border-[#2b2e3b] transition-colors ${
+                              isClickHouseReadOnly
+                                ? 'opacity-40 cursor-not-allowed'
+                                : 'hover:bg-[#2c303c] hover:text-white cursor-pointer'
+                            }`}
+                            title={
+                              isClickHouseReadOnly
+                                ? 'Read-only user from users.xml cannot be modified via SQL'
+                                : 'Edit Permissions & Roles'
+                            }
                           >
                             <Shield className="h-3 w-3 text-amber-400" />
                             <span>Permissions</span>
@@ -1339,18 +1524,36 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
                           <button
                             type="button"
+                            disabled={isClickHouseReadOnly}
                             onClick={() => handleOpenPasswordModal(u)}
-                            className="p-1.5 rounded text-zinc-400 hover:text-white hover:bg-[#2d303b] transition-colors cursor-pointer"
-                            title="Change Password"
+                            className={`p-1.5 rounded text-zinc-400 transition-colors ${
+                              isClickHouseReadOnly
+                                ? 'opacity-40 cursor-not-allowed'
+                                : 'hover:text-white hover:bg-[#2d303b] cursor-pointer'
+                            }`}
+                            title={
+                              isClickHouseReadOnly
+                                ? 'Read-only user from users.xml cannot have password changed via SQL'
+                                : 'Change Password'
+                            }
                           >
                             <Key className="h-3.5 w-3.5" />
                           </button>
 
                           <button
                             type="button"
+                            disabled={isClickHouseReadOnly}
                             onClick={() => handleDeleteUser(u)}
-                            className="p-1.5 rounded text-zinc-400 hover:text-rose-400 hover:bg-[#2d303b] transition-colors cursor-pointer"
-                            title="Delete User"
+                            className={`p-1.5 rounded text-zinc-400 transition-colors ${
+                              isClickHouseReadOnly
+                                ? 'opacity-40 cursor-not-allowed'
+                                : 'hover:text-rose-400 hover:bg-[#2d303b] cursor-pointer'
+                            }`}
+                            title={
+                              isClickHouseReadOnly
+                                ? 'Read-only user from users.xml cannot be dropped via SQL'
+                                : 'Delete User'
+                            }
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1879,6 +2082,157 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                         {permissionModal.rawGrants.join('\n')}
                       </pre>
                     </div>
+                  )}
+                </>
+              ) : connection.driver === 'clickhouse' ? (
+                <>
+                  {/* ClickHouse Scope Selection (*.*, <db>.*, <db>.<table>) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-zinc-300 font-medium mb-1">Database Scope</label>
+                      <select
+                        value={permissionModal.dbScope}
+                        onChange={(e) =>
+                          setPermissionModal((prev) => ({
+                            ...prev,
+                            dbScope: e.target.value,
+                            chTableScope: e.target.value === '*.*' ? '' : prev.chTableScope,
+                          }))
+                        }
+                        className="w-full bg-[#131419] px-2.5 py-1.5 rounded text-xs text-zinc-100 border border-[#2c303c] focus:outline-none"
+                      >
+                        <option value="*.*">*.* (All Databases &amp; Tables)</option>
+                        {availableDatabases.map((db) => (
+                          <option key={db} value={db}>
+                            {db}.* (Database: {db})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-zinc-300 font-medium mb-1">
+                        Table Scope <span className="text-zinc-500 font-normal">(optional, for db.table)</span>
+                      </label>
+                      <input
+                        type="text"
+                        disabled={permissionModal.dbScope === '*.*'}
+                        value={permissionModal.chTableScope}
+                        onChange={(e) =>
+                          setPermissionModal((prev) => ({ ...prev, chTableScope: e.target.value }))
+                        }
+                        placeholder={permissionModal.dbScope === '*.*' ? 'Select a database first' : 'Leave blank for *'}
+                        className="w-full bg-[#131419] px-2.5 py-1.5 rounded text-xs text-zinc-100 border border-[#2c303c] focus:outline-none disabled:opacity-50"
+                      />
+                    </div>
+                  </div>
+
+                  {/* ClickHouse Privileges */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="font-semibold text-zinc-300">ClickHouse Privileges</span>
+                      <div className="flex items-center gap-2 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['SELECT', 'SHOW'],
+                            }))
+                          }
+                          className="text-blue-400 hover:underline cursor-pointer"
+                        >
+                          Read Only
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['SELECT', 'INSERT', 'ALTER', 'SHOW'],
+                            }))
+                          }
+                          className="text-blue-400 hover:underline cursor-pointer"
+                        >
+                          Read &amp; Write
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['ALL'],
+                            }))
+                          }
+                          className="text-amber-400 hover:underline cursor-pointer"
+                        >
+                          All
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: [],
+                            }))
+                          }
+                          className="text-zinc-400 hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-2.5 bg-[#14151a] rounded border border-[#282a36]">
+                      {CLICKHOUSE_PRIVILEGES.map((priv) => {
+                        const isChecked =
+                          permissionModal.selectedPrivileges.includes('ALL') ||
+                          permissionModal.selectedPrivileges.includes(priv);
+                        return (
+                          <label
+                            key={priv}
+                            className={`flex items-center gap-1.5 p-1 rounded cursor-pointer transition-colors ${
+                              isChecked ? 'text-zinc-100 bg-blue-500/10' : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleTogglePrivilege(priv)}
+                              className="rounded"
+                            />
+                            <span className="truncate text-[11px] font-mono">{priv}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Grant Option */}
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={permissionModal.withGrantOption}
+                      onChange={(e) => setPermissionModal((prev) => ({ ...prev, withGrantOption: e.target.checked }))}
+                      className="rounded"
+                    />
+                    <span className="text-zinc-300">WITH GRANT OPTION (Allow user to grant permissions to others)</span>
+                  </label>
+
+                  {/* Existing Grants Output */}
+                  {permissionModal.isLoadingGrants ? (
+                    <div className="text-[11px] text-zinc-400 font-mono">Loading current grants...</div>
+                  ) : (
+                    permissionModal.rawGrants.length > 0 && (
+                      <div>
+                        <span className="text-zinc-400 block mb-1 font-medium">Current Grants on Server:</span>
+                        <pre className="p-2 bg-[#101115] rounded border border-[#22242c] font-mono text-[10px] text-zinc-400 overflow-x-auto max-h-24">
+                          {permissionModal.rawGrants.join('\n')}
+                        </pre>
+                      </div>
+                    )
                   )}
                 </>
               ) : (
