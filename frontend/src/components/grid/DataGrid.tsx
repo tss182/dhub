@@ -374,12 +374,21 @@ export const DataGrid: React.FC<DataGridProps> = ({
         return false;
       }
       const colMeta = columns.find((c) => c.name === colName);
-      if ((colMeta as any)?.defaultKind === 'GENERATED_STORED') {
+      if (
+        (colMeta as any)?.defaultKind === 'GENERATED_STORED' ||
+        (colMeta as any)?.isComputed ||
+        colMeta?.isGenerated
+      ) {
+        return false;
+      }
+      const drv = (driver || '').toLowerCase();
+      const rawType = (colMeta?.rawType || colMeta?.dataType || '').trim().toUpperCase();
+      if (rawType === 'ROWVERSION' || ((drv === 'mssql' || drv === 'sqlserver') && rawType === 'TIMESTAMP')) {
         return false;
       }
       return true;
     },
-    [isReadOnly, isRedis, isQdrant, isElasticsearch, isMongo, primaryKeys, columns]
+    [isReadOnly, isRedis, isQdrant, isElasticsearch, isMongo, primaryKeys, columns, driver]
   );
 
   const isCellEditable = useCallback(
@@ -2028,7 +2037,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         if (vr.isInsert) {
           targetColMap.forEach(({ col, val }) => {
             if (col.isAutoIncrement || !isColumnEditable(col.name, true)) return;
-            stageCellUpdate(tabId, vr.rowId, {}, {}, col.name, cleanPastedValue(val, col.dataType));
+            stageCellUpdate(tabId, vr.rowId, {}, {}, col.name, cleanPastedValue(val, col.dataType, driver));
           });
         } else {
           const targetRow = vr.rowData || getRowByGlobalIndex(vr.globalRowIndex!);
@@ -2041,7 +2050,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
               pkMap,
               originalRowValues,
               col.name,
-              cleanPastedValue(val, col.dataType)
+              cleanPastedValue(val, col.dataType, driver)
             );
           });
         }
@@ -2050,7 +2059,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
         const initialValues: Record<string, unknown> = {};
         targetColMap.forEach(({ col, val }) => {
           if (col.isAutoIncrement || !isColumnEditable(col.name, true)) return;
-          initialValues[col.name] = cleanPastedValue(val, col.dataType);
+          initialValues[col.name] = cleanPastedValue(val, col.dataType, driver);
         });
         stageRowInsert(tabId, newRowId, initialValues);
       }
@@ -2171,7 +2180,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
             if (!col.isAutoIncrement && isColumnEditable(col.name, true) && staged.changes[col.name] !== undefined) {
               const rawVal = staged.changes[col.name];
               if (rawVal !== undefined && rawVal !== null) {
-                initialValues[col.name] = cleanPastedValue(rawVal, col.dataType);
+                initialValues[col.name] = cleanPastedValue(rawVal, col.dataType, driver);
               }
             }
           });
@@ -2192,7 +2201,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                   ? staged.changes[col.name]
                   : sourceRow[idx];
               if (rawVal !== undefined && rawVal !== null) {
-                initialValues[col.name] = cleanPastedValue(rawVal, col.dataType);
+                initialValues[col.name] = cleanPastedValue(rawVal, col.dataType, driver);
               }
             }
           });

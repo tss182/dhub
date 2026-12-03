@@ -3,6 +3,7 @@ package elasticsearch
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -747,5 +748,119 @@ func TestElasticsearchMultiIndexConcreteIndexAndApplyChanges(t *testing.T) {
 	if docMap, _ := updateBody["doc"].(map[string]any); docMap["_index"] != nil {
 		t.Fatalf("expected _index to be excluded from _source doc, got %+v", docMap)
 	}
+}
+
+func TestPing_RejectsHTMLAndRedirectAndNonESJSON(t *testing.T) {
+	t.Run("rejects HTML 200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>hello</body></html>`))
+		}))
+		defer srv.Close()
+
+		drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+		if err != nil {
+			t.Fatalf("NewElasticsearchDriver: %v", err)
+		}
+		defer drv.Close()
+
+		if err := drv.Ping(context.Background()); err == nil {
+			t.Fatal("expected Ping to reject HTML 200 response")
+		}
+	})
+
+	t.Run("rejects 3xx redirect with Location", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://es.example.com:9200/", http.StatusMovedPermanently)
+		}))
+		defer srv.Close()
+
+		drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+		if err != nil {
+			t.Fatalf("NewElasticsearchDriver: %v", err)
+		}
+		defer drv.Close()
+
+		err = drv.Ping(context.Background())
+		if err == nil {
+			t.Fatal("expected Ping to reject 301 redirect")
+		}
+		if !strings.Contains(err.Error(), "301") || !strings.Contains(err.Error(), "https://es.example.com:9200/") {
+			t.Fatalf("expected redirect error to include status 301 and Location, got: %v", err)
+		}
+	})
+
+	t.Run("rejects non-Elasticsearch JSON", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"hello":"world"}`))
+		}))
+		defer srv.Close()
+
+		drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+		if err != nil {
+			t.Fatalf("NewElasticsearchDriver: %v", err)
+		}
+		defer drv.Close()
+
+		if err := drv.Ping(context.Background()); err == nil {
+			t.Fatal("expected Ping to reject non-Elasticsearch JSON response")
+		}
+	})
+}
+
+func TestDoRequest_PlainHTTPToHTTPSHint(t *testing.T) {
+	t.Run("TLS server returning 400 HTTP-to-HTTPS", func(t *testing.T) {
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"cluster_name":"es","version":{"number":"8.15.0"}}`))
+		}))
+		defer tlsSrv.Close()
+
+		plainURL := strings.Replace(tlsSrv.URL, "https://", "http://", 1)
+		drv, err := NewElasticsearchDriver(plainURL, "", "", nil)
+		if err != nil {
+			t.Fatalf("NewElasticsearchDriver: %v", err)
+		}
+		defer drv.Close()
+
+		err = drv.Ping(context.Background())
+		if err == nil {
+			t.Fatal("expected Ping over http:// to TLS server to fail")
+		}
+		if !strings.Contains(err.Error(), "Elasticsearch 8+ enables HTTPS by default on port 9200") {
+			t.Fatalf("expected HTTPS hint in error, got: %v", err)
+		}
+	})
+
+	t.Run("EOF on http://", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		drv, err := NewElasticsearchDriver("http://"+ln.Addr().String(), "", "", nil)
+		if err != nil {
+			t.Fatalf("NewElasticsearchDriver: %v", err)
+		}
+		defer drv.Close()
+
+		err = drv.Ping(context.Background())
+		if err == nil {
+			t.Fatal("expected Ping over http:// to closed connection to fail")
+		}
+		if !strings.Contains(err.Error(), "Elasticsearch 8+ enables HTTPS by default on port 9200") {
+			t.Fatalf("expected HTTPS hint in error, got: %v", err)
+		}
+	})
 }
 

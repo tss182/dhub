@@ -20,12 +20,15 @@ const maxExtraPools = 8
 
 type MSSQLDriver struct {
 	db        *sql.DB
+	tabDB     *sql.DB
 	connStr   string
 	defaultDB string
 
-	mu        sync.Mutex
-	pools     map[string]*sql.DB
-	poolOrder []string
+	mu           sync.Mutex
+	pools        map[string]*sql.DB
+	poolOrder    []string
+	tabPools     map[string]*sql.DB
+	tabPoolOrder []string
 
 	tabSessOnce sync.Once
 	tabSess     *driver.TabSessionManager
@@ -33,26 +36,35 @@ type MSSQLDriver struct {
 
 func (m *MSSQLDriver) tabSessionMgr() *driver.TabSessionManager {
 	m.tabSessOnce.Do(func() {
-		m.tabSess = driver.NewTabSessionManager(m.dbFor)
+		m.tabSess = driver.NewTabSessionManager(m.tabDBFor)
 	})
 	return m.tabSess
 }
 
-func openPool(connStr string) (*sql.DB, error) {
+func openPoolWithLimits(connStr string, maxOpen, maxIdle int) (*sql.DB, error) {
 	db, err := sql.Open("sqlserver", connStr)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(1)
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	return db, nil
 }
 
+func openPool(connStr string) (*sql.DB, error) {
+	return openPoolWithLimits(connStr, 4, 1)
+}
+
 func NewMSSQLDriver(connStr string) (*MSSQLDriver, error) {
 	db, err := openPool(connStr)
 	if err != nil {
+		return nil, err
+	}
+	tabDB, err := openPoolWithLimits(connStr, 0, 0)
+	if err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 
@@ -66,29 +78,49 @@ func NewMSSQLDriver(connStr string) (*MSSQLDriver, error) {
 
 	return &MSSQLDriver{
 		db:        db,
+		tabDB:     tabDB,
 		connStr:   connStr,
 		defaultDB: defaultDB,
 		pools:     make(map[string]*sql.DB),
+		tabPools:  make(map[string]*sql.DB),
 	}, nil
 }
 
 func (m *MSSQLDriver) dbFor(database string) (*sql.DB, error) {
+	return m.resolvePool(database, m.db, &m.pools, &m.poolOrder, 4, 1)
+}
+
+func (m *MSSQLDriver) tabDBFor(database string) (*sql.DB, error) {
+	if m.tabDB == nil {
+		return m.dbFor(database)
+	}
+	return m.resolvePool(database, m.tabDB, &m.tabPools, &m.tabPoolOrder, 0, 0)
+}
+
+func (m *MSSQLDriver) resolvePool(database string, defaultPool *sql.DB, poolsPtr *map[string]*sql.DB, orderPtr *[]string, maxOpen, maxIdle int) (*sql.DB, error) {
 	database = strings.TrimSpace(database)
 	if database == "" || database == "main" || database == m.defaultDB {
-		return m.db, nil
+		return defaultPool, nil
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if pool, ok := m.pools[database]; ok {
-		for i, name := range m.poolOrder {
+	if *poolsPtr == nil {
+		*poolsPtr = make(map[string]*sql.DB)
+	}
+	pools := *poolsPtr
+	order := *orderPtr
+
+	if pool, ok := pools[database]; ok {
+		for i, name := range order {
 			if name == database {
-				m.poolOrder = append(m.poolOrder[:i], m.poolOrder[i+1:]...)
+				order = append(order[:i], order[i+1:]...)
 				break
 			}
 		}
-		m.poolOrder = append(m.poolOrder, database)
+		order = append(order, database)
+		*orderPtr = order
 		return pool, nil
 	}
 
@@ -100,27 +132,28 @@ func (m *MSSQLDriver) dbFor(database string) (*sql.DB, error) {
 	q.Set("database", database)
 	u.RawQuery = q.Encode()
 
-	pool, err := openPool(u.String())
+	pool, err := openPoolWithLimits(u.String(), maxOpen, maxIdle)
 	if err != nil {
 		return nil, err
 	}
-	for i := 0; i < len(m.poolOrder) && len(m.poolOrder) >= maxExtraPools; {
-		evict := m.poolOrder[i]
-		oldPool, exists := m.pools[evict]
+	for i := 0; i < len(order) && len(order) >= maxExtraPools; {
+		evict := order[i]
+		oldPool, exists := pools[evict]
 		if !exists {
-			m.poolOrder = append(m.poolOrder[:i], m.poolOrder[i+1:]...)
+			order = append(order[:i], order[i+1:]...)
 			continue
 		}
 		if oldPool.Stats().InUse > 0 {
 			i++
 			continue
 		}
-		m.poolOrder = append(m.poolOrder[:i], m.poolOrder[i+1:]...)
+		order = append(order[:i], order[i+1:]...)
 		_ = oldPool.Close()
-		delete(m.pools, evict)
+		delete(pools, evict)
 	}
-	m.pools[database] = pool
-	m.poolOrder = append(m.poolOrder, database)
+	pools[database] = pool
+	order = append(order, database)
+	*orderPtr = order
 	return pool, nil
 }
 
@@ -137,8 +170,15 @@ func (m *MSSQLDriver) Close() error {
 		_ = pool.Close()
 		delete(m.pools, name)
 	}
+	for name, pool := range m.tabPools {
+		_ = pool.Close()
+		delete(m.tabPools, name)
+	}
 	m.mu.Unlock()
 
+	if m.tabDB != nil {
+		_ = m.tabDB.Close()
+	}
 	if m.db != nil {
 		return m.db.Close()
 	}
@@ -483,38 +523,21 @@ func (m *MSSQLDriver) GetTableStructure(ctx context.Context, database, schema, t
 			c.name AS column_name,
 			i.is_unique,
 			i.is_primary_key,
-			i.type_desc
+			i.type_desc,
+			ic.is_included_column,
+			ic.is_descending_key,
+			COALESCE(i.filter_definition, '') AS filter_definition
 		FROM sys.indexes i
 		JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
 		JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
 		JOIN sys.tables t ON i.object_id = t.object_id
 		JOIN sys.schemas s ON t.schema_id = s.schema_id
 		WHERE s.name = @p1 AND t.name = @p2 AND i.is_hypothetical = 0 AND i.name IS NOT NULL
-		ORDER BY i.name, ic.key_ordinal;`
+		ORDER BY i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id;`
 
 	if idxRows, idxErr := db.QueryContext(ctx, idxQuery, schema, table); idxErr == nil {
 		defer idxRows.Close()
-		idxPos := make(map[string]int)
-		for idxRows.Next() {
-			var idxName, colName, typeDesc string
-			var isUnique, isPrimary bool
-			if err := idxRows.Scan(&idxName, &colName, &isUnique, &isPrimary, &typeDesc); err != nil {
-				continue
-			}
-			pos, exists := idxPos[idxName]
-			if !exists {
-				pos = len(structure.Indexes)
-				idxPos[idxName] = pos
-				structure.Indexes = append(structure.Indexes, driver.IndexMeta{
-					Name:      idxName,
-					Columns:   []string{},
-					IsUnique:  isUnique,
-					IsPrimary: isPrimary,
-					Type:      typeDesc,
-				})
-			}
-			structure.Indexes[pos].Columns = append(structure.Indexes[pos].Columns, colName)
-		}
+		structure.Indexes = scanMSSQLIndexRows(idxRows)
 	}
 
 	// 4b. Check Constraints
@@ -694,17 +717,77 @@ func generateMSSQLDDL(schema, table string, s *driver.TableStructure) string {
 			continue
 		}
 		var cols []string
-		for _, c := range idx.Columns {
-			cols = append(cols, quoteIdent(c))
+		for i, c := range idx.Columns {
+			colExpr := quoteIdent(c)
+			if i < len(idx.Descending) && idx.Descending[i] {
+				colExpr += " DESC"
+			}
+			cols = append(cols, colExpr)
 		}
 		unique := ""
 		if idx.IsUnique {
 			unique = "UNIQUE "
 		}
-		sb.WriteString(fmt.Sprintf("\n\nCREATE %sINDEX %s ON %s (%s);", unique, quoteIdent(idx.Name), prefix, strings.Join(cols, ", ")))
+		stmt := fmt.Sprintf("\n\nCREATE %sINDEX %s ON %s (%s)", unique, quoteIdent(idx.Name), prefix, strings.Join(cols, ", "))
+		if len(idx.IncludedColumns) > 0 {
+			var incCols []string
+			for _, c := range idx.IncludedColumns {
+				incCols = append(incCols, quoteIdent(c))
+			}
+			stmt += fmt.Sprintf(" INCLUDE (%s)", strings.Join(incCols, ", "))
+		}
+		if idx.Filter != "" {
+			stmt += fmt.Sprintf(" WHERE %s", idx.Filter)
+		}
+		stmt += ";"
+		sb.WriteString(stmt)
 	}
 
 	return sb.String()
+}
+
+func scanMSSQLIndexRows(idxRows *sql.Rows) []driver.IndexMeta {
+	var indexes []driver.IndexMeta
+	idxPos := make(map[string]int)
+	for idxRows.Next() {
+		var idxName, colName, typeDesc, filterDef string
+		var isUnique, isPrimary, isIncluded, isDesc bool
+		if err := idxRows.Scan(&idxName, &colName, &isUnique, &isPrimary, &typeDesc, &isIncluded, &isDesc, &filterDef); err != nil {
+			continue
+		}
+		pos, exists := idxPos[idxName]
+		if !exists {
+			pos = len(indexes)
+			idxPos[idxName] = pos
+			indexes = append(indexes, driver.IndexMeta{
+				Name:      idxName,
+				Columns:   []string{},
+				IsUnique:  isUnique,
+				IsPrimary: isPrimary,
+				Type:      typeDesc,
+				Filter:    strings.TrimSpace(filterDef),
+			})
+		}
+		if isIncluded {
+			indexes[pos].IncludedColumns = append(indexes[pos].IncludedColumns, colName)
+		} else {
+			indexes[pos].Columns = append(indexes[pos].Columns, colName)
+			indexes[pos].Descending = append(indexes[pos].Descending, isDesc)
+		}
+	}
+	for i := range indexes {
+		hasDesc := false
+		for _, d := range indexes[i].Descending {
+			if d {
+				hasDesc = true
+				break
+			}
+		}
+		if !hasDesc {
+			indexes[i].Descending = nil
+		}
+	}
+	return indexes
 }
 
 func (m *MSSQLDriver) Execute(ctx context.Context, req driver.QueryRequest) (*driver.QueryResult, error) {

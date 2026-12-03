@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1184,3 +1185,207 @@ func TestRedisBackupToolStatus_BuiltinForRDump(t *testing.T) {
 		t.Errorf("expected redis-cli candidate for .rdb, got %q", primary)
 	}
 }
+
+// ============================================================
+// MS-17: MSSQL sqlcmd Backup & Restore Tests
+// ============================================================
+
+func containsArg(args []string, target string) bool {
+	for _, a := range args {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+func argValue(args []string, flag string) (string, bool) {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+func TestMSSQL_BuildSqlcmdArgs(t *testing.T) {
+	t.Run("verify-full has -N and no -C", func(t *testing.T) {
+		conn := &store.ConnectionConfig{
+			Host:     "db.example.com",
+			Port:     1433,
+			Username: "sa",
+			SSLMode:  "verify-full",
+		}
+		args := buildSqlcmdArgs(conn, "backup", "appdb", "/var/opt/mssql/backup/appdb.bak")
+		if !containsArg(args, "-N") {
+			t.Errorf("expected -N in args: %v", args)
+		}
+		if containsArg(args, "-C") {
+			t.Errorf("did not expect -C for verify-full in args: %v", args)
+		}
+		if !containsArg(args, "-b") {
+			t.Errorf("expected -b in args: %v", args)
+		}
+		if s, ok := argValue(args, "-S"); !ok || s != "db.example.com,1433" {
+			t.Errorf("unexpected -S value: %q (ok=%v)", s, ok)
+		}
+		if q, ok := argValue(args, "-Q"); !ok || !strings.Contains(q, "BACKUP DATABASE [appdb] TO DISK = N'/var/opt/mssql/backup/appdb.bak'") {
+			t.Errorf("unexpected -Q value: %q (ok=%v)", q, ok)
+		}
+		if u, ok := argValue(args, "-U"); !ok || u != "sa" {
+			t.Errorf("expected -U sa, got %q (ok=%v)", u, ok)
+		}
+	})
+
+	t.Run("verify-ca has -N and no -C", func(t *testing.T) {
+		conn := &store.ConnectionConfig{
+			Host:    "db.example.com",
+			Port:    1433,
+			SSLMode: "verify-ca",
+		}
+		args := buildSqlcmdArgs(conn, "restore_bak", "my]db", "/tmp/my'db.bak")
+		if !containsArg(args, "-N") {
+			t.Errorf("expected -N in args: %v", args)
+		}
+		if containsArg(args, "-C") {
+			t.Errorf("did not expect -C for verify-ca in args: %v", args)
+		}
+		if !containsArg(args, "-E") {
+			t.Errorf("expected -E when username is empty: %v", args)
+		}
+		if q, ok := argValue(args, "-Q"); !ok || !strings.Contains(q, "RESTORE DATABASE [my]]db] FROM DISK = N'/tmp/my''db.bak' WITH REPLACE") {
+			t.Errorf("unexpected -Q value: %q (ok=%v)", q, ok)
+		}
+	})
+
+	t.Run("require/prefer include -N and -C", func(t *testing.T) {
+		for _, mode := range []string{"require", "required", "prefer", "preferred"} {
+			conn := &store.ConnectionConfig{Host: "127.0.0.1", Port: 54321, SSLMode: mode}
+			args := buildSqlcmdArgs(conn, "restore_sql", "appdb", "/tmp/init.sql")
+			if !containsArg(args, "-N") || !containsArg(args, "-C") {
+				t.Errorf("SSLMode=%q expected both -N and -C, got: %v", mode, args)
+			}
+			if !containsArg(args, "-b") {
+				t.Errorf("SSLMode=%q expected -b, got: %v", mode, args)
+			}
+			if d, ok := argValue(args, "-d"); !ok || d != "appdb" {
+				t.Errorf("SSLMode=%q expected -d appdb, got %q", mode, d)
+			}
+			if f, ok := argValue(args, "-i"); !ok || f != "/tmp/init.sql" {
+				t.Errorf("SSLMode=%q expected -i /tmp/init.sql, got %q", mode, f)
+			}
+		}
+	})
+
+	t.Run("disable omits -N and -C", func(t *testing.T) {
+		for _, mode := range []string{"", "disable", "disabled"} {
+			conn := &store.ConnectionConfig{Host: `sql01\SQLEXPRESS`, SSLMode: mode}
+			args := buildSqlcmdArgs(conn, "restore_sql", "appdb", "/tmp/init.sql")
+			if containsArg(args, "-N") || containsArg(args, "-C") {
+				t.Errorf("SSLMode=%q expected neither -N nor -C, got: %v", mode, args)
+			}
+			if s, ok := argValue(args, "-S"); !ok || s != `sql01\SQLEXPRESS` {
+				t.Errorf("expected named instance without port, got %q", s)
+			}
+		}
+	})
+}
+
+func TestMSSQL_IsServerSideBakPath(t *testing.T) {
+	if !isMSSQLServerSideBakPath("mssql", "/var/opt/mssql/backup/db.bak") {
+		t.Errorf("expected true for mssql .bak")
+	}
+	if !isMSSQLServerSideBakPath("sqlserver", `C:\Backup\DB.BAK`) {
+		t.Errorf("expected true for sqlserver .BAK")
+	}
+	if isMSSQLServerSideBakPath("mssql", "/tmp/db.sql") {
+		t.Errorf("expected false for mssql .sql")
+	}
+	if isMSSQLServerSideBakPath("postgres", "/tmp/db.bak") {
+		t.Errorf("expected false for postgres .bak")
+	}
+}
+
+func TestMSSQL_BackupAndRestoreBak_FakeSqlcmd(t *testing.T) {
+	localStore, cleanup := setupTestStore(t)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	argsLog := filepath.Join(tmpDir, "sqlcmd-args.txt")
+	fakeSqlcmd := filepath.Join(tmpDir, "sqlcmd")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsLog)
+	if err := os.WriteFile(fakeSqlcmd, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake sqlcmd: %v", err)
+	}
+
+	ctx := context.Background()
+	_, err := localStore.SaveConnection(ctx, store.ConnectionConfig{
+		ID:           "mssql-1",
+		Name:         "MSSQL Test",
+		Driver:       "mssql",
+		Host:         "db.internal",
+		Port:         1433,
+		DatabaseName: "appdb",
+		Username:     "sa",
+		Password:     "secret",
+		SSLMode:      "verify-full",
+	})
+	if err != nil {
+		t.Fatalf("save conn: %v", err)
+	}
+
+	sm := manager.NewSessionManager(localStore)
+	defer sm.CloseAll()
+	svc := NewSchemaService(localStore, sm, nil)
+
+	optsJSON := fmt.Sprintf(`{"toolPath":%q}`, fakeSqlcmd)
+	remoteBak := "/var/opt/mssql/backup/nonexistent_local.bak"
+
+	msg, err := svc.BackupDatabase("mssql-1", "appdb", remoteBak, optsJSON)
+	if err != nil {
+		t.Fatalf("BackupDatabase(.bak) failed: %v", err)
+	}
+	if !strings.Contains(msg, "on server") || !strings.Contains(msg, remoteBak) {
+		t.Errorf("unexpected backup message: %q", msg)
+	}
+
+	loggedBytes, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	logged := string(loggedBytes)
+	if !strings.Contains(logged, "-b\n") || !strings.Contains(logged, "-N\n") || strings.Contains(logged, "-C\n") {
+		t.Errorf("unexpected sqlcmd backup args:\n%s", logged)
+	}
+	if !strings.Contains(logged, "BACKUP DATABASE [appdb] TO DISK = N'/var/opt/mssql/backup/nonexistent_local.bak'") {
+		t.Errorf("expected BACKUP DATABASE query in args:\n%s", logged)
+	}
+
+	// Restore .bak should not fail on local os.Stat
+	if _, err := svc.RestoreDatabaseWithOptions("mssql-1", "appdb", remoteBak, optsJSON); err != nil {
+		t.Fatalf("RestoreDatabaseWithOptions(.bak) failed: %v", err)
+	}
+	loggedBytes, err = os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log after restore: %v", err)
+	}
+	if !strings.Contains(string(loggedBytes), "RESTORE DATABASE [appdb] FROM DISK = N'/var/opt/mssql/backup/nonexistent_local.bak' WITH REPLACE") {
+		t.Errorf("expected RESTORE DATABASE query in args:\n%s", string(loggedBytes))
+	}
+
+	// Restore .sql with failing sqlcmd (-b exit 1) must report failure
+	failSqlcmd := filepath.Join(tmpDir, "sqlcmd-fail")
+	if err := os.WriteFile(failSqlcmd, []byte("#!/bin/sh\necho 'Msg 102, Level 15, State 1: Incorrect syntax' >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatalf("write failing sqlcmd: %v", err)
+	}
+	localSQL := filepath.Join(tmpDir, "restore.sql")
+	if err := os.WriteFile(localSQL, []byte("SELECT 1;\nGO\nBAD SQL;\n"), 0644); err != nil {
+		t.Fatalf("write restore.sql: %v", err)
+	}
+	failOpts := fmt.Sprintf(`{"toolPath":%q}`, failSqlcmd)
+	_, err = svc.RestoreDatabaseWithOptions("mssql-1", "appdb", localSQL, failOpts)
+	if err == nil || !strings.Contains(err.Error(), "sqlcmd restore failed") {
+		t.Fatalf("expected sqlcmd restore failure on non-zero exit, got: %v", err)
+	}
+}
+

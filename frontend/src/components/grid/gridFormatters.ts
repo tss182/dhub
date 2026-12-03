@@ -114,6 +114,19 @@ export function getColumnInputType(dataType?: string, driver?: string): 'date' |
   if (drv === 'clickhouse' && /\bDATETIME64\b/.test(upperRaw)) {
     return 'text';
   }
+  // MSSQL datetimeoffset, timestamp/rowversion, and datetime2 with fractional seconds must remain text
+  // to preserve timezone offsets, fractional precision, and avoid treating rowversion as a date.
+  if (upper === 'DATETIMEOFFSET' || upper === 'ROWVERSION') {
+    return 'text';
+  }
+  if (drv === 'mssql' || drv === 'sqlserver') {
+    if (upper === 'TIMESTAMP') {
+      return 'text';
+    }
+    if (upper === 'DATETIME2' && (!size || /^[1-7]$/.test(size))) {
+      return 'text';
+    }
+  }
   // Oracle DATE always includes HH24:MI:SS
   if (drv === 'oracle' && upper === 'DATE') {
     return 'datetime-local';
@@ -446,7 +459,7 @@ export function tryParseJson(text: string): { headers?: string[]; rows: (string 
   return null;
 }
 
-export function cleanPastedValue(val: any, dataType?: string): any {
+export function cleanPastedValue(val: any, dataType?: string, driver?: string): any {
   if (val === null || val === undefined) return null;
   let str = String(val).trim();
   if (str === '' || str.toUpperCase() === 'NULL' || str.toLowerCase() === '<null>') {
@@ -465,7 +478,7 @@ export function cleanPastedValue(val: any, dataType?: string): any {
     if (str === 'false' || str === 'f' || str === '0') return false;
   }
 
-  const inputType = getColumnInputType(dataType);
+  const inputType = getColumnInputType(dataType, driver);
   if (inputType !== 'text') {
     return normalizeDateCommitValue(str, inputType);
   }

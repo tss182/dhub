@@ -530,6 +530,14 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 				filePath += ".rdump"
 			}
 		}
+	} else if isMSSQLDriver(conn.Driver) {
+		if !strings.HasSuffix(lowerPath, ".bak") && !strings.HasSuffix(lowerPath, ".sql") && !strings.HasSuffix(lowerPath, ".sql.gz") && !strings.HasSuffix(lowerPath, ".gz") {
+			if strings.EqualFold(opts.Format, "bak") {
+				filePath += ".bak"
+			} else {
+				filePath += ".sql"
+			}
+		}
 	} else if !strings.HasSuffix(lowerPath, ".sql") && !strings.HasSuffix(lowerPath, ".sql.gz") && !strings.HasSuffix(lowerPath, ".gz") && !strings.HasSuffix(lowerPath, ".dump") && !strings.HasSuffix(lowerPath, ".backup") && !strings.HasSuffix(lowerPath, ".tar") {
 		if opts.Format == "custom" {
 			filePath += ".dump"
@@ -1039,36 +1047,30 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 			return "", emitErr(err)
 		}
 
-	case "mssql":
+	case "mssql", "sqlserver":
 		binPath, _, err := resolveBackupToolPathWithDriver("mssql", opts.ToolPath, "please install SQL Server Command Line Utilities (sqlcmd), or click 'Download Tool' in the Backup modal", "sqlcmd")
 		if err != nil {
 			return "", emitErr(err)
 		}
-		if isDHubPortableTool(binPath) || strings.HasSuffix(strings.ToLower(filePath), ".sql") {
+		isBak := strings.HasSuffix(strings.ToLower(filePath), ".bak")
+		if isDHubPortableTool(binPath) {
+			if isBak {
+				return "", emitErr(fmt.Errorf("creating binary .bak backups requires the real Microsoft sqlcmd/mssql-tools binary; portable fallback only supports .sql files"))
+			}
 			if err := s.backupDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, opts); err != nil {
 				_ = os.Remove(filePath)
 				return "", emitErr(err)
 			}
 			break
 		}
-		host := strings.TrimSpace(conn.Host)
-		if host == "" {
-			host = "localhost"
+		if !isBak {
+			if err := s.backupDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, opts); err != nil {
+				_ = os.Remove(filePath)
+				return "", emitErr(err)
+			}
+			break
 		}
-		port := conn.Port
-		if port <= 0 {
-			port = 1433
-		}
-		server := fmt.Sprintf("%s,%d", host, port)
-		safeFile := strings.ReplaceAll(filePath, "'", "''")
-		safeDB := strings.ReplaceAll(database, "]", "]]")
-		tsql := fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT, FORMAT", safeDB, safeFile)
-		args := []string{"-S", server, "-Q", tsql, "-C"}
-		if strings.TrimSpace(conn.Username) != "" {
-			args = append(args, "-U", conn.Username)
-		} else {
-			args = append(args, "-E")
-		}
+		args := buildSqlcmdArgs(conn, "backup", database, filePath)
 		cmd := execCommandContext(ctx, binPath, args...)
 		if strings.TrimSpace(conn.Username) != "" && conn.Password != "" {
 			cmd.Env = append(os.Environ(), "SQLCMDPASSWORD="+conn.Password)
@@ -1078,7 +1080,7 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 			if msg == "" {
 				msg = err.Error()
 			}
-			return "", fmt.Errorf("sqlcmd backup failed: %s", msg)
+			return "", emitErr(fmt.Errorf("sqlcmd backup failed: %s", msg))
 		}
 
 	case "clickhouse":
@@ -1095,6 +1097,17 @@ func (s *SchemaService) BackupDatabase(connectionID, database, filePath, options
 
 	default:
 		return "", emitErr(fmt.Errorf("unsupported driver for backup: %s", conn.Driver))
+	}
+
+	if isMSSQLServerSideBakPath(conn.Driver, filePath) {
+		s.emitBackupProgress(app.BackupProgressEvent{
+			ConnectionID: connectionID,
+			Database:     database,
+			Status:       "completed",
+			Percent:      100,
+			Message:      "Backup completed on server",
+		})
+		return fmt.Sprintf("Database '%s' backed up on server to %s", database, filePath), nil
 	}
 
 	info, err := os.Stat(filePath)
@@ -1165,14 +1178,17 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 		return "", fmt.Errorf("please select a .sql backup file to restore")
 	}
 
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return "", fmt.Errorf("backup file not found: %w", err)
+	var totalBytes int64
+	if !isMSSQLServerSideBakPath(conn.Driver, filePath) {
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return "", fmt.Errorf("backup file not found: %w", err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("selected path is a directory, please select a .sql file")
+		}
+		totalBytes = info.Size()
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("selected path is a directory, please select a .sql file")
-	}
-	totalBytes := info.Size()
 
 	s.emitRestoreProgress(app.BackupProgressEvent{
 		ConnectionID: connectionID,
@@ -1487,13 +1503,15 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 			return "", fmt.Errorf("mongorestore failed: %s", msg)
 		}
 
-	case "mssql":
+	case "mssql", "sqlserver":
 		binPath, _, err := resolveBackupToolPathWithDriver("mssql", opts.ToolPath, "please install SQL Server Command Line Utilities (sqlcmd), or click 'Download Tool' in the Restore modal", "sqlcmd")
 		if err != nil {
 			return "", emitErr(err)
 		}
-		if isDHubPortableTool(binPath) {
-			if strings.HasSuffix(strings.ToLower(filePath), ".bak") {
+		isBak := strings.HasSuffix(strings.ToLower(filePath), ".bak")
+		isGzip := strings.HasSuffix(strings.ToLower(filePath), ".gz")
+		if isDHubPortableTool(binPath) || isGzip {
+			if isBak {
 				return "", emitErr(fmt.Errorf("restoring binary .bak backups requires the real Microsoft sqlcmd/mssql-tools binary; portable fallback only supports .sql files"))
 			}
 			if err := s.restoreDatabaseNativeSQL(ctx, connectionID, conn.Driver, database, filePath, totalBytes); err != nil {
@@ -1509,29 +1527,11 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 			TotalBytes:   totalBytes,
 			Message:      fmt.Sprintf("Running %s...", filepath.Base(binPath)),
 		})
-		host := strings.TrimSpace(conn.Host)
-		if host == "" {
-			host = "localhost"
+		mode := "restore_sql"
+		if isBak {
+			mode = "restore_bak"
 		}
-		port := conn.Port
-		if port <= 0 {
-			port = 1433
-		}
-		server := fmt.Sprintf("%s,%d", host, port)
-		var args []string
-		if strings.HasSuffix(strings.ToLower(filePath), ".bak") {
-			safeFile := strings.ReplaceAll(filePath, "'", "''")
-			safeDB := strings.ReplaceAll(database, "]", "]]")
-			tsql := fmt.Sprintf("RESTORE DATABASE [%s] FROM DISK = N'%s' WITH REPLACE", safeDB, safeFile)
-			args = []string{"-S", server, "-Q", tsql, "-C"}
-		} else {
-			args = []string{"-S", server, "-d", database, "-i", filePath, "-C"}
-		}
-		if strings.TrimSpace(conn.Username) != "" {
-			args = append(args, "-U", conn.Username)
-		} else {
-			args = append(args, "-E")
-		}
+		args := buildSqlcmdArgs(conn, mode, database, filePath)
 		cmd := execCommandContext(ctx, binPath, args...)
 		if strings.TrimSpace(conn.Username) != "" && conn.Password != "" {
 			cmd.Env = append(os.Environ(), "SQLCMDPASSWORD="+conn.Password)
@@ -1541,7 +1541,7 @@ func (s *SchemaService) RestoreDatabaseWithOptions(connectionID, database, fileP
 			if msg == "" {
 				msg = err.Error()
 			}
-			return "", fmt.Errorf("sqlcmd restore failed: %s", msg)
+			return "", emitErr(fmt.Errorf("sqlcmd restore failed: %s", msg))
 		}
 
 	case "clickhouse":

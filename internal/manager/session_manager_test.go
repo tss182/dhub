@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"dhub/internal/store"
+	"github.com/microsoft/go-mssqldb/msdsn"
 	_ "modernc.org/sqlite"
 )
 
@@ -237,7 +238,10 @@ func TestMSSQLDSN_DefaultSSLKeepsLoginEncrypted(t *testing.T) {
 			DatabaseName: "master",
 			SSLMode:      sslMode,
 		}
-		dsn := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+		dsn, err := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+		if err != nil {
+			t.Fatalf("SSLMode=%q: buildMSSQLDSN failed: %v", sslMode, err)
+		}
 		if !strings.Contains(dsn, "encrypt=false") {
 			t.Errorf("SSLMode=%q: expected DSN %q to contain encrypt=false", sslMode, dsn)
 		}
@@ -264,7 +268,10 @@ func TestMSSQLDSN_Strict(t *testing.T) {
 		DatabaseName: "master",
 		SSLMode:      "strict",
 	}
-	dsn := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+	dsn, err := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+	if err != nil {
+		t.Fatalf("buildMSSQLDSN failed: %v", err)
+	}
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
@@ -274,5 +281,218 @@ func TestMSSQLDSN_Strict(t *testing.T) {
 	}
 	if got := u.Query().Get("trustservercertificate"); got != "false" {
 		t.Errorf("trustservercertificate = %q, want %q", got, "false")
+	}
+}
+
+func TestBuildMSSQLDSN(t *testing.T) {
+	t.Run("named instance without port", func(t *testing.T) {
+		cfg := store.ConnectionConfig{
+			Driver:       "mssql",
+			Host:         `srv\SQLEXPRESS`,
+			Port:         0,
+			Username:     "sa",
+			Password:     "secret",
+			DatabaseName: "appdb",
+		}
+		dsn, err := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+		if err != nil {
+			t.Fatalf("buildMSSQLDSN failed: %v", err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
+		}
+		if u.Host != "srv" {
+			t.Errorf("Host = %q, want %q", u.Host, "srv")
+		}
+		if u.Path != "/SQLEXPRESS" {
+			t.Errorf("Path = %q, want %q", u.Path, "/SQLEXPRESS")
+		}
+		if _, err := msdsn.Parse(dsn); err != nil {
+			t.Errorf("msdsn.Parse(%q) failed: %v", dsn, err)
+		}
+	})
+
+	t.Run("ipv6 unbracketed and bracketed", func(t *testing.T) {
+		for _, host := range []string{"::1", "[::1]"} {
+			cfg := store.ConnectionConfig{
+				Driver:       "mssql",
+				Host:         host,
+				Port:         1433,
+				Username:     "sa",
+				Password:     "secret",
+				DatabaseName: "master",
+			}
+			dsn, err := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+			if err != nil {
+				t.Fatalf("host=%q: buildMSSQLDSN failed: %v", host, err)
+			}
+			u, err := url.Parse(dsn)
+			if err != nil {
+				t.Fatalf("host=%q: url.Parse(%q) failed: %v", host, dsn, err)
+			}
+			if u.Host != "[::1]:1433" {
+				t.Errorf("host=%q: u.Host = %q, want %q", host, u.Host, "[::1]:1433")
+			}
+			if _, err := msdsn.Parse(dsn); err != nil {
+				t.Errorf("host=%q: msdsn.Parse(%q) failed: %v", host, dsn, err)
+			}
+		}
+	})
+
+	t.Run("explicit port", func(t *testing.T) {
+		cfg := store.ConnectionConfig{
+			Driver:       "mssql",
+			Host:         "db.local",
+			Port:         1500,
+			Username:     "sa",
+			Password:     "secret",
+			DatabaseName: "master",
+		}
+		dsn, err := buildMSSQLDSN(cfg, cfg.Host, cfg.Port)
+		if err != nil {
+			t.Fatalf("buildMSSQLDSN failed: %v", err)
+		}
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
+		}
+		if u.Host != "db.local:1500" {
+			t.Errorf("u.Host = %q, want %q", u.Host, "db.local:1500")
+		}
+		if _, err := msdsn.Parse(dsn); err != nil {
+			t.Errorf("msdsn.Parse(%q) failed: %v", dsn, err)
+		}
+	})
+
+	t.Run("named instance via SSH without explicit port errors", func(t *testing.T) {
+		cfg := store.ConnectionConfig{
+			Driver:       "mssql",
+			Host:         `srv\SQLEXPRESS`,
+			Port:         0,
+			SSHEnabled:   true,
+			Username:     "sa",
+			Password:     "secret",
+			DatabaseName: "master",
+		}
+		_, err := buildMSSQLDSN(cfg, "127.0.0.1", 54321)
+		if err == nil {
+			t.Fatal("expected error for named instance via SSH without explicit port, got nil")
+		}
+	})
+}
+
+func TestResolveSSHRemoteTargetOracle(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      store.ConnectionConfig
+		wantHost string
+		wantPort int
+	}{
+		{
+			name:     "oracle URL without port",
+			cfg:      store.ConnectionConfig{Driver: "oracle", Host: "oracle://u:p@db.internal/FREEPDB1", Port: 0},
+			wantHost: "db.internal",
+			wantPort: 1521,
+		},
+		{
+			name:     "oracle host without port",
+			cfg:      store.ConnectionConfig{Driver: "oracle", Host: "db.internal", Port: 0},
+			wantHost: "db.internal",
+			wantPort: 1521,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotHost, gotPort := resolveSSHRemoteTarget(tc.cfg)
+			if gotHost != tc.wantHost || gotPort != tc.wantPort {
+				t.Errorf("resolveSSHRemoteTarget() = (%q, %d), want (%q, %d)", gotHost, gotPort, tc.wantHost, tc.wantPort)
+			}
+		})
+	}
+}
+
+func TestBuildOracleDSN_URLWithSSHAndSSL(t *testing.T) {
+	cfg := store.ConnectionConfig{
+		Driver:       "oracle",
+		Host:         "oracle://hr:secret@db.internal/FREEPDB1",
+		Port:         0,
+		SSHEnabled:   true,
+		SSLMode:      "verify-full",
+		SSLCAPath:    "/etc/oracle/wallet",
+		DatabaseName: "FREEPDB1",
+	}
+	dsn, dbName := buildOracleDSN(cfg, "127.0.0.1", 49152)
+	if dbName != "FREEPDB1" {
+		t.Errorf("dbName = %q, want %q", dbName, "FREEPDB1")
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
+	}
+	if u.Host != "127.0.0.1:49152" {
+		t.Errorf("u.Host = %q, want %q", u.Host, "127.0.0.1:49152")
+	}
+	q := u.Query()
+	if got := q.Get("SSL"); got != "true" {
+		t.Errorf("SSL = %q, want %q", got, "true")
+	}
+	if got := q.Get("SSL Verify"); got != "true" {
+		t.Errorf("SSL Verify = %q, want %q", got, "true")
+	}
+	if got := q.Get("WALLET"); got != "/etc/oracle/wallet" {
+		t.Errorf("WALLET = %q, want %q", got, "/etc/oracle/wallet")
+	}
+
+	// Existing query params on URL must not be overwritten.
+	cfgExisting := cfg
+	cfgExisting.Host = "oracle://hr:secret@db.internal/FREEPDB1?ssl=true&SSL+Verify=false"
+	cfgExisting.SSLMode = "verify-full"
+	dsn2, _ := buildOracleDSN(cfgExisting, "127.0.0.1", 49152)
+	u2, err := url.Parse(dsn2)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", dsn2, err)
+	}
+	if got := u2.Query().Get("SSL Verify"); got != "false" {
+		t.Errorf("existing SSL Verify overwritten: got %q, want %q", got, "false")
+	}
+	if u2.Query().Has("SSL") {
+		t.Errorf("existing lowercase ssl should not be duplicated with uppercase SSL in %q", dsn2)
+	}
+}
+
+func TestResolveSSHRemoteTarget_Redis(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      store.ConnectionConfig
+		wantHost string
+		wantPort int
+	}{
+		{
+			name:     "redis host without port",
+			cfg:      store.ConnectionConfig{Driver: "redis", Host: "cache.internal", Port: 0},
+			wantHost: "cache.internal",
+			wantPort: 6379,
+		},
+		{
+			name:     "rediss URL without port",
+			cfg:      store.ConnectionConfig{Driver: "redis", Host: "rediss://cache.internal/2", Port: 0},
+			wantHost: "cache.internal",
+			wantPort: 6379,
+		},
+		{
+			name:     "redis URL with auth without port",
+			cfg:      store.ConnectionConfig{Driver: "redis", Host: "redis://:secret@cache.internal/0", Port: 0},
+			wantHost: "cache.internal",
+			wantPort: 6379,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotHost, gotPort := resolveSSHRemoteTarget(tc.cfg)
+			if gotHost != tc.wantHost || gotPort != tc.wantPort {
+				t.Errorf("resolveSSHRemoteTarget() = (%q, %d), want (%q, %d)", gotHost, gotPort, tc.wantHost, tc.wantPort)
+			}
+		})
 	}
 }

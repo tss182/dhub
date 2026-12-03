@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -115,6 +116,8 @@ func hasUnsafeESPath(rawPath string) bool {
 	return false
 }
 
+const esPlainHTTPToHTTPSHint = "(hint: Elasticsearch 8+ enables HTTPS by default on port 9200; enable SSL/TLS in the SSL tab or use https://)"
+
 func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
@@ -201,6 +204,9 @@ func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string
 
 	resp, err := e.client.Do(req)
 	if err != nil {
+		if strings.Contains(err.Error(), "malformed HTTP response") || (strings.HasPrefix(strings.ToLower(e.baseURL), "http://") && errors.Is(err, io.EOF)) {
+			return nil, 0, fmt.Errorf("%w %s", err, esPlainHTTPToHTTPSHint)
+		}
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
@@ -212,6 +218,10 @@ func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string
 	}
 	if len(respBytes) > maxESResponseBytes {
 		return nil, resp.StatusCode, fmt.Errorf("elasticsearch response exceeds %d MiB safety limit", maxESResponseBytes>>20)
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return respBytes, resp.StatusCode, fmt.Errorf("elasticsearch HTTP %d redirect to %q (update connection URL directly; redirects are not followed to protect credentials)", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
 	if resp.StatusCode >= 400 {
@@ -254,7 +264,11 @@ func (e *ElasticsearchDriver) doRequest(ctx context.Context, method, path string
 		if json.Unmarshal(respBytes, &strErrEnv) == nil && strErrEnv.Error != "" {
 			return respBytes, resp.StatusCode, fmt.Errorf("elasticsearch error (%d): %s", resp.StatusCode, strErrEnv.Error)
 		}
-		return respBytes, resp.StatusCode, fmt.Errorf("elasticsearch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		msg := strings.TrimSpace(string(respBytes))
+		if strings.HasPrefix(strings.ToLower(e.baseURL), "http://") && strings.Contains(msg, "HTTP request to an HTTPS server") {
+			return respBytes, resp.StatusCode, fmt.Errorf("elasticsearch HTTP %d: %s %s", resp.StatusCode, msg, esPlainHTTPToHTTPSHint)
+		}
+		return respBytes, resp.StatusCode, fmt.Errorf("elasticsearch HTTP %d: %s", resp.StatusCode, msg)
 	}
 
 	return respBytes, resp.StatusCode, nil
@@ -272,13 +286,18 @@ func (e *ElasticsearchDriver) ServerVersion(ctx context.Context) (string, error)
 		return "", err
 	}
 	var root struct {
-		Version struct {
+		ClusterName string `json:"cluster_name"`
+		Tagline     string `json:"tagline"`
+		Version     struct {
 			Number       string `json:"number"`
 			Distribution string `json:"distribution"`
 		} `json:"version"`
 	}
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return "", nil
+		return "", fmt.Errorf("invalid Elasticsearch response from GET /: not valid JSON (%w)", err)
+	}
+	if root.Version.Number == "" && root.ClusterName == "" {
+		return "", fmt.Errorf("endpoint did not return an Elasticsearch or OpenSearch cluster banner")
 	}
 	e.mu.Lock()
 	if strings.EqualFold(root.Version.Distribution, "opensearch") {

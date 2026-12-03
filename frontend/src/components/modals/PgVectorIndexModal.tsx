@@ -100,6 +100,7 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
   const [overview, setOverview] = useState<TableVectorOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [activeExecutionId, setActiveExecutionId] = useState<string | null>(null);
 
   // Create / Advise form state
   const [selectedCol, setSelectedCol] = useState('');
@@ -113,6 +114,8 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
   const [withLists, setWithLists] = useState('100');
   const [whereClause, setWhereClause] = useState('');
   const [concurrently, setConcurrently] = useState(true);
+  const [maintenanceWorkMem, setMaintenanceWorkMem] = useState('');
+  const [maxParallelWorkers, setMaxParallelWorkers] = useState('');
 
   const loadAll = async (silent = false) => {
     if (!connectionId || !tableName) return;
@@ -164,12 +167,12 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
 
   // Poll pg_stat_progress_create_index every 2s while index builds are in progress
   useEffect(() => {
-    if (!isOpen || !overview?.inProgress?.length) return;
+    if (!isOpen || (!overview?.inProgress?.length && busyAction === null)) return;
     const timer = window.setInterval(() => {
       loadAll(true);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [isOpen, overview?.inProgress?.length, connectionId, database, schema, tableName]);
+  }, [isOpen, overview?.inProgress?.length, busyAction, connectionId, database, schema, tableName]);
 
   const activeColMeta = useMemo(
     () => overview?.columns?.find((c) => c.name === selectedCol) || overview?.columns?.[0],
@@ -224,25 +227,45 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
     const withClause = withParts.length > 0 ? ` WITH (${withParts.join(', ')})` : '';
     const whereSql = whereClause.trim() ? ` WHERE ${whereClause.trim()}` : '';
     const concSql = concurrently ? 'CONCURRENTLY ' : '';
-    return `CREATE INDEX ${concSql}${qIdent(autoName)} ON ${tblRef} USING ${method} (${expr} ${opclass})${withClause}${whereSql};`;
-  }, [selectedCol, activeColMeta, schema, tableName, indexName, method, quantization, dims, withM, withEfConstruction, withLists, opclass, whereClause, concurrently]);
+    const createSql = `CREATE INDEX ${concSql}${qIdent(autoName)} ON ${tblRef} USING ${method} (${expr} ${opclass})${withClause}${whereSql};`;
+
+    const prefixLines: string[] = [];
+    const suffixLines: string[] = [];
+    if (maintenanceWorkMem.trim()) {
+      const memLiteral = maintenanceWorkMem.trim().replace(/'/g, "''");
+      prefixLines.push(`SET maintenance_work_mem = '${memLiteral}';`);
+      suffixLines.unshift('RESET maintenance_work_mem;');
+    }
+    if (maxParallelWorkers.trim()) {
+      const workersVal = parseInt(maxParallelWorkers.trim(), 10);
+      if (Number.isFinite(workersVal) && workersVal >= 0) {
+        prefixLines.push(`SET max_parallel_maintenance_workers = ${workersVal};`);
+        suffixLines.unshift('RESET max_parallel_maintenance_workers;');
+      }
+    }
+    return [...prefixLines, createSql, ...suffixLines].join('\n');
+  }, [selectedCol, activeColMeta, schema, tableName, indexName, method, quantization, dims, withM, withEfConstruction, withLists, opclass, whereClause, concurrently, maintenanceWorkMem, maxParallelWorkers]);
 
   if (!isOpen) return null;
 
   const execSql = async (sql: string, label: string, switchTabOnSuccess?: 'existing' | 'create') => {
+    const executionId = `pgvec-idx-${Date.now()}`;
     setBusyAction(label);
+    setActiveExecutionId(executionId);
     try {
       const res: any = await QueryService.ExecuteQuery({
-        executionId: `pgvec-idx-${Date.now()}`,
+        executionId,
         connectionId,
         database: database || 'postgres',
         schema: schema || 'public',
         sql,
         limit: 100,
         offset: 0,
+        timeoutSeconds: -1,
       } as any);
       if (res?.error) {
         alertError(label, res.error);
+        await loadAll(true);
         return;
       }
       alertSuccess(label, 'Completed successfully.');
@@ -251,8 +274,20 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
       onChanged?.();
     } catch (err: any) {
       alertError(label, err?.message || String(err));
+      await loadAll(true);
     } finally {
+      setActiveExecutionId(null);
       setBusyAction(null);
+    }
+  };
+
+  const handleCancelBuild = async () => {
+    if (!activeExecutionId) return;
+    try {
+      await QueryService.CancelQuery(activeExecutionId);
+      await loadAll(true);
+    } catch (err: any) {
+      alertError('Cancel Build', err?.message || String(err));
     }
   };
 
@@ -387,32 +422,47 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {/* Live build progress */}
+          {((overview?.inProgress && overview.inProgress.length > 0) || (busyAction !== null && activeExecutionId !== null)) && (
+            <div className="rounded-lg border border-blue-500/35 bg-blue-500/10 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-blue-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>
+                    {overview?.inProgress?.length
+                      ? 'Index Build in Progress (pg_stat_progress_create_index)'
+                      : `${busyAction} in Progress...`}
+                  </span>
+                </div>
+                {activeExecutionId && (
+                  <button
+                    type="button"
+                    onClick={handleCancelBuild}
+                    className="px-2.5 py-1 rounded text-[11px] font-medium bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 cursor-pointer"
+                  >
+                    Cancel Build
+                  </button>
+                )}
+              </div>
+              {overview?.inProgress?.map((p, i) => (
+                <div key={i} className="space-y-1">
+                  <div className="flex justify-between text-[11px] font-mono text-zinc-200">
+                    <span>{p.indexName || 'building index'} — {p.phase}</span>
+                    <span>{p.percent.toFixed(1)}% ({p.tuplesDone.toLocaleString()}/{p.tuplesTotal.toLocaleString()} tuples)</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+                    <div
+                      className="h-full bg-blue-500 transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(2, p.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {activeTab === 'existing' ? (
             <>
-              {/* Live build progress */}
-              {overview?.inProgress && overview.inProgress.length > 0 && (
-                <div className="rounded-lg border border-blue-500/35 bg-blue-500/10 p-3 space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-blue-300">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>Index Build in Progress (pg_stat_progress_create_index)</span>
-                  </div>
-                  {overview.inProgress.map((p, i) => (
-                    <div key={i} className="space-y-1">
-                      <div className="flex justify-between text-[11px] font-mono text-zinc-200">
-                        <span>{p.indexName || 'building index'} — {p.phase}</span>
-                        <span>{p.percent.toFixed(1)}% ({p.tuplesDone.toLocaleString()}/{p.tuplesTotal.toLocaleString()} tuples)</span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
-                        <div
-                          className="h-full bg-blue-500 transition-all duration-300"
-                          style={{ width: `${Math.min(100, Math.max(2, p.percent))}%` }}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
               {loading && !overview ? (
                 <div className="py-10 text-center text-xs text-zinc-400">Loading vector indexes...</div>
               ) : !overview?.indexes?.length ? (
@@ -662,6 +712,33 @@ export const PgVectorIndexModal: React.FC<PgVectorIndexModalProps> = ({
                   className="w-full h-8 px-2.5 rounded bg-[#1d1f27] border border-[#2f323e] font-mono text-zinc-100"
                 />
               </label>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-zinc-400">
+                    maintenance_work_mem (optional{estimatedBuildMemMb ? `, est. ~${estimatedBuildMemMb}MB` : ''})
+                  </span>
+                  <input
+                    type="text"
+                    value={maintenanceWorkMem}
+                    onChange={(e) => setMaintenanceWorkMem(e.target.value)}
+                    placeholder="e.g. 512MB, 2GB"
+                    className="w-full h-8 px-2.5 rounded bg-[#1d1f27] border border-[#2f323e] font-mono text-zinc-100"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-zinc-400">max_parallel_maintenance_workers (optional)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={64}
+                    value={maxParallelWorkers}
+                    onChange={(e) => setMaxParallelWorkers(e.target.value)}
+                    placeholder="e.g. 4"
+                    className="w-full h-8 px-2.5 rounded bg-[#1d1f27] border border-[#2f323e] font-mono text-zinc-100"
+                  />
+                </label>
+              </div>
 
               <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
                 <input

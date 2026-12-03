@@ -323,3 +323,134 @@ func TestFormatSQLVal_Float32(t *testing.T) {
 	}
 }
 
+func TestTabSessionsUseSeparatePool(t *testing.T) {
+	drv, err := NewPostgresDriver("postgres://u:p@localhost:5432/appdb?sslmode=disable")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer drv.Close()
+
+	if mgr := drv.tabSessionMgr(); mgr == nil {
+		t.Fatal("tabSessionMgr returned nil")
+	}
+
+	tabDefault, err := drv.tabPoolFor("appdb")
+	if err != nil {
+		t.Fatalf("tabPoolFor(appdb): %v", err)
+	}
+	if tabDefault == drv.db {
+		t.Fatalf("tabPoolFor(appdb) must be separate from metadata pool drv.db")
+	}
+	for _, alias := range []string{"", "main"} {
+		got, err := drv.tabPoolFor(alias)
+		if err != nil {
+			t.Fatalf("tabPoolFor(%q): %v", alias, err)
+		}
+		if got != tabDefault {
+			t.Fatalf("tabPoolFor(%q) should share the default tab pool", alias)
+		}
+	}
+
+	tabAnalytics, err := drv.tabPoolFor("analytics")
+	if err != nil {
+		t.Fatalf("tabPoolFor(analytics): %v", err)
+	}
+	metaAnalytics, err := drv.dbFor("analytics")
+	if err != nil {
+		t.Fatalf("dbFor(analytics): %v", err)
+	}
+	if tabAnalytics == metaAnalytics || tabAnalytics == tabDefault {
+		t.Fatalf("tabPoolFor(analytics) must be distinct from metadata and default tab pools")
+	}
+	again, err := drv.tabPoolFor("analytics")
+	if err != nil || again != tabAnalytics {
+		t.Fatalf("tabPoolFor(analytics) must reuse pool (err=%v)", err)
+	}
+
+	drv.CloseDatabasePool("analytics")
+	drv.mu.Lock()
+	_, hasMeta := drv.pools["analytics"]
+	_, hasTab := drv.tabPools["analytics"]
+	drv.mu.Unlock()
+	if hasMeta || hasTab {
+		t.Fatalf("CloseDatabasePool should remove both metadata and tab pools (meta=%v, tab=%v)", hasMeta, hasTab)
+	}
+}
+
+func TestConnStrFor(t *testing.T) {
+	drv, err := NewPostgresDriver("postgres://u:p@localhost:5432/appdb?sslmode=disable")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer drv.Close()
+
+	for _, name := range []string{"", "main", "appdb"} {
+		got, err := drv.connStrFor(name)
+		if err != nil || got != drv.connStr {
+			t.Fatalf("connStrFor(%q) = (%q, %v), want %q", name, got, err, drv.connStr)
+		}
+	}
+	got, err := drv.connStrFor("analytics")
+	if err != nil {
+		t.Fatalf("connStrFor(analytics): %v", err)
+	}
+	want := "postgres://u:p@localhost:5432/analytics?sslmode=disable"
+	if got != want {
+		t.Fatalf("connStrFor(analytics) = %q, want %q", got, want)
+	}
+}
+
+func TestTrackExecutionLifecycle(t *testing.T) {
+	drv, err := NewPostgresDriver("postgres://u:p@localhost:5432/appdb?sslmode=disable")
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	defer drv.Close()
+
+	// Without a registered tab PID, TrackExecution is a safe no-op and CancelExecution returns false.
+	untrackMissing := drv.TrackExecution("exec-missing", "tab-unknown")
+	cancelled, cErr := drv.CancelExecution("exec-missing")
+	if cancelled || cErr != nil {
+		t.Fatalf("CancelExecution(exec-missing) = (%v, %v), want (false, nil)", cancelled, cErr)
+	}
+	untrackMissing()
+
+	// Simulate a pinned tab connection PID (as recorded by BeginTxForTab / Execute).
+	drv.execMu.Lock()
+	drv.tabPIDs["tab-1"] = pgExecEntry{pid: 4242, db: "appdb"}
+	drv.execMu.Unlock()
+
+	untrack := drv.TrackExecution("exec-1", "tab-1")
+	drv.execMu.Lock()
+	entry, ok := drv.activeExecs["exec-1"]
+	drv.execMu.Unlock()
+	if !ok || entry.pid != 4242 || entry.db != "appdb" {
+		t.Fatalf("activeExecs[exec-1] = (%+v, %v), want {pid:4242 db:appdb}", entry, ok)
+	}
+
+	// TxEnded must preserve tabPIDs because the pinned tab connection remains open.
+	drv.TxEnded("tab-1")
+	drv.execMu.Lock()
+	_, stillHasPID := drv.tabPIDs["tab-1"]
+	drv.execMu.Unlock()
+	if !stillHasPID {
+		t.Fatal("TxEnded must not clear tabPIDs for pinned tab")
+	}
+
+	untrack()
+	drv.execMu.Lock()
+	_, stillActive := drv.activeExecs["exec-1"]
+	drv.execMu.Unlock()
+	if stillActive {
+		t.Fatal("untrack must remove execution from activeExecs")
+	}
+
+	drv.CloseSession("tab-1")
+	drv.execMu.Lock()
+	_, afterClose := drv.tabPIDs["tab-1"]
+	drv.execMu.Unlock()
+	if afterClose {
+		t.Fatal("CloseSession must remove tabPIDs entry")
+	}
+}
+

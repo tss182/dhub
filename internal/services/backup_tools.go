@@ -137,6 +137,10 @@ func findDownloadedToolPath(driverName string, candidates ...string) string {
 			for _, name := range names {
 				full := filepath.Join(dir, name)
 				if info, err := os.Stat(full); err == nil && !info.IsDir() {
+					if (drv == "mongodb" || drv == "mongo") && isDHubPortableTool(full) {
+						_ = os.Remove(full)
+						continue
+					}
 					return full
 				}
 			}
@@ -146,18 +150,29 @@ func findDownloadedToolPath(driverName string, candidates ...string) string {
 }
 
 func resolveBackupToolPathWithDriver(driverName, customPath, installHint string, candidates ...string) (string, string, error) {
+	drv := strings.ToLower(strings.TrimSpace(driverName))
+	isMongo := drv == "mongodb" || drv == "mongo"
 	custom := strings.TrimSpace(customPath)
 	if custom != "" {
 		if info, err := os.Stat(custom); err == nil && !info.IsDir() {
+			if isMongo && isDHubPortableTool(custom) {
+				return "", "missing", fmt.Errorf("portable shell stub %q is not valid for %s; please install MongoDB Database Tools", custom, strings.Join(candidates, " or "))
+			}
 			return custom, "custom", nil
 		}
 		if found, err := exec.LookPath(custom); err == nil {
+			if isMongo && isDHubPortableTool(found) {
+				return "", "missing", fmt.Errorf("portable shell stub %q is not valid for %s; please install MongoDB Database Tools", found, strings.Join(candidates, " or "))
+			}
 			return found, "custom", nil
 		}
 		return "", "missing", fmt.Errorf("custom backup executable not found at: %s", custom)
 	}
 	for _, bin := range candidates {
 		if found, err := exec.LookPath(bin); err == nil {
+			if isMongo && isDHubPortableTool(found) {
+				continue
+			}
 			return found, "system", nil
 		}
 	}
@@ -273,9 +288,9 @@ func (s *SchemaService) DownloadBackupTool(driverName, mode string) (*BackupTool
 		}
 		// Never write a fake portable stub for binary-archive tools like MongoDB (mongodump/mongorestore).
 		if drv == "mongodb" {
-			errMsg := fmt.Sprintf("failed to download %s; please install MongoDB Database Tools manually", toolBin)
+			errMsg := fmt.Sprintf("failed to download %s; please install MongoDB Database Tools (mongodb-database-tools) from https://www.mongodb.com/try/download/database-tools", toolBin)
 			if downloadedErr != nil {
-				errMsg = fmt.Sprintf("failed to install %s: %v (please install MongoDB Database Tools manually)", toolBin, downloadedErr)
+				errMsg = fmt.Sprintf("failed to install %s: %v (please install MongoDB Database Tools from https://www.mongodb.com/try/download/database-tools)", toolBin, downloadedErr)
 			}
 			emit("error", 0, 0, 0, "", errMsg)
 			return nil, fmt.Errorf("%s", errMsg)
@@ -343,6 +358,10 @@ func execCommandContext(ctx context.Context, name string, args ...string) *exec.
 
 func verifyBinaryRunnable(binPath string) bool {
 	if isDHubPortableTool(binPath) {
+		base := strings.ToLower(filepath.Base(binPath))
+		if strings.HasPrefix(base, "mongodump") || strings.HasPrefix(base, "mongorestore") {
+			return false
+		}
 		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -356,6 +375,9 @@ func verifyBinaryRunnable(binPath string) bool {
 }
 
 func writePortableToolExecutable(targetDir, drv, toolName string) error {
+	if drv == "mongodb" || drv == "mongo" || toolName == "mongodump" || toolName == "mongorestore" {
+		return fmt.Errorf("portable shell stub is not supported for %s; please install MongoDB Database Tools", toolName)
+	}
 	fileName := toolName
 	var content string
 	if runtime.GOOS == "windows" {
@@ -3135,3 +3157,77 @@ func (s *SchemaService) restoreRedisScript(
 	}
 	return execBatch()
 }
+
+func isMSSQLDriver(driverName string) bool {
+	d := strings.ToLower(strings.TrimSpace(driverName))
+	return d == "mssql" || d == "sqlserver"
+}
+
+func isMSSQLServerSideBakPath(driverName, filePath string) bool {
+	return isMSSQLDriver(driverName) && strings.HasSuffix(strings.ToLower(strings.TrimSpace(filePath)), ".bak")
+}
+
+// buildSqlcmdArgs builds command-line arguments for sqlcmd backup and restore operations.
+// mode must be one of "backup", "restore_bak", or "restore_sql".
+func buildSqlcmdArgs(conn *store.ConnectionConfig, mode, database, filePath string) []string {
+	if conn == nil {
+		conn = &store.ConnectionConfig{}
+	}
+	host := strings.TrimSpace(conn.Host)
+	if host == "" {
+		host = "localhost"
+	}
+	port := conn.Port
+	var server string
+	if strings.Contains(host, "\\") && port <= 0 {
+		server = host
+	} else {
+		if port <= 0 {
+			port = 1433
+		}
+		server = fmt.Sprintf("%s,%d", host, port)
+	}
+
+	db := strings.TrimSpace(database)
+	if db == "" {
+		db = strings.TrimSpace(conn.DatabaseName)
+	}
+
+	args := []string{"-S", server, "-b"}
+
+	switch mode {
+	case "backup":
+		safeFile := strings.ReplaceAll(filePath, "'", "''")
+		safeDB := strings.ReplaceAll(db, "]", "]]")
+		tsql := fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT, FORMAT", safeDB, safeFile)
+		args = append(args, "-Q", tsql)
+	case "restore_bak":
+		safeFile := strings.ReplaceAll(filePath, "'", "''")
+		safeDB := strings.ReplaceAll(db, "]", "]]")
+		tsql := fmt.Sprintf("RESTORE DATABASE [%s] FROM DISK = N'%s' WITH REPLACE", safeDB, safeFile)
+		args = append(args, "-Q", tsql)
+	default: // "restore_sql"
+		if db != "" {
+			args = append(args, "-d", db)
+		}
+		args = append(args, "-i", filePath)
+	}
+
+	sslMode := strings.ToLower(strings.TrimSpace(conn.SSLMode))
+	if sslMode != "" && sslMode != "disable" && sslMode != "disabled" {
+		args = append(args, "-N")
+		switch sslMode {
+		case "require", "required", "prefer", "preferred":
+			args = append(args, "-C")
+		}
+	}
+
+	if strings.TrimSpace(conn.Username) != "" {
+		args = append(args, "-U", conn.Username)
+	} else {
+		args = append(args, "-E")
+	}
+
+	return args
+}
+

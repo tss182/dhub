@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net"
 	"reflect"
 	"strconv"
@@ -181,6 +183,8 @@ type mockRedisServer struct {
 	commands [][]string
 	lists    map[string][]string
 	types    map[string]string
+	kv       map[string]string
+	scanKeys []string
 	rejectDB bool
 }
 
@@ -194,6 +198,7 @@ func newMockRedisServer(t *testing.T) *mockRedisServer {
 		ln:    ln,
 		lists: make(map[string][]string),
 		types: make(map[string]string),
+		kv:    make(map[string]string),
 	}
 	go s.serve()
 	t.Cleanup(func() { _ = ln.Close() })
@@ -262,6 +267,7 @@ func (s *mockRedisServer) handleConn(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
 	inMulti := false
+	queuedCount := 0
 
 	for {
 		args, err := readRESPCommand(r)
@@ -301,27 +307,57 @@ func (s *mockRedisServer) handleConn(c net.Conn) {
 			continue
 		case "MULTI":
 			inMulti = true
+			queuedCount = 0
 			_, _ = c.Write([]byte("+OK\r\n"))
 			continue
 		case "EXEC":
 			inMulti = false
-			_, _ = c.Write([]byte("*0\r\n"))
+			_, _ = fmt.Fprintf(c, "*%d\r\n", queuedCount)
+			for i := 0; i < queuedCount; i++ {
+				_, _ = c.Write([]byte(":1\r\n"))
+			}
+			queuedCount = 0
 			continue
 		case "DISCARD":
 			inMulti = false
+			queuedCount = 0
 			_, _ = c.Write([]byte("+OK\r\n"))
 			continue
 		}
 
 		if inMulti {
+			queuedCount++
 			_, _ = c.Write([]byte("+QUEUED\r\n"))
 			continue
 		}
 
 		switch cmd {
 		case "SCAN":
-			// *2\r\n$1\r\n0\r\n*0\r\n
-			_, _ = c.Write([]byte("*2\r\n$1\r\n0\r\n*0\r\n"))
+			var typeOpt string
+			for i := 2; i+1 < len(args); i++ {
+				if strings.EqualFold(args[i], "TYPE") {
+					typeOpt = args[i+1]
+				}
+			}
+			s.mu.Lock()
+			var matched []string
+			for _, k := range s.scanKeys {
+				if typeOpt != "" {
+					kt := s.types[k]
+					if kt == "" {
+						kt = "string"
+					}
+					if !strings.EqualFold(kt, typeOpt) {
+						continue
+					}
+				}
+				matched = append(matched, k)
+			}
+			s.mu.Unlock()
+			_, _ = fmt.Fprintf(c, "*2\r\n$1\r\n0\r\n*%d\r\n", len(matched))
+			for _, k := range matched {
+				_, _ = fmt.Fprintf(c, "$%d\r\n%s\r\n", len(k), k)
+			}
 		case "TYPE":
 			s.mu.Lock()
 			t := s.types[args[1]]
@@ -331,12 +367,25 @@ func (s *mockRedisServer) handleConn(c net.Conn) {
 			}
 			_, _ = fmt.Fprintf(c, "+%s\r\n", t)
 		case "GET":
-			_, _ = c.Write([]byte("$-1\r\n"))
+			s.mu.Lock()
+			val, ok := s.kv[args[1]]
+			s.mu.Unlock()
+			if !ok {
+				_, _ = c.Write([]byte("$-1\r\n"))
+			} else {
+				_, _ = fmt.Fprintf(c, "$%d\r\n%s\r\n", len(val), val)
+			}
+		case "HGET":
+			_, _ = c.Write([]byte("$3\r\nval\r\n"))
+		case "ZSCORE":
+			_, _ = c.Write([]byte("$3\r\n100\r\n"))
+		case "XADD":
+			_, _ = c.Write([]byte("$3\r\n1-0\r\n"))
 		case "SET":
 			_, _ = c.Write([]byte("+OK\r\n"))
 		case "PTTL", "TTL":
 			_, _ = c.Write([]byte(":-1\r\n"))
-		case "XDEL", "JSON.DEL", "DEL", "PEXPIRE", "EXPIRE", "PERSIST":
+		case "HSET", "HDEL", "RPUSH", "SADD", "SREM", "ZADD", "ZREM", "XDEL", "JSON.DEL", "DEL", "PEXPIRE", "EXPIRE", "PERSIST":
 			_, _ = c.Write([]byte(":1\r\n"))
 		case "FT._LIST":
 			_, _ = c.Write([]byte("*0\r\n"))
@@ -580,6 +629,287 @@ func TestParseAndPreviewSubSecondTTL(t *testing.T) {
 	}
 	if stmts[1] != `SET mykey "bar" KEEPTTL` {
 		t.Errorf("stmts[1] = %q, want 'SET mykey \"bar\" KEEPTTL'", stmts[1])
+	}
+}
+
+func TestFormatRedisResult_RESP3Types(t *testing.T) {
+	// 1. map[any]any sorted alphabetically
+	cols, rows, affected, errMsg := formatRedisResult("HGETALL", map[any]any{
+		"b": "2",
+		"a": int64(1),
+		"nested": map[any]any{
+			"x": []any{"p", "q"},
+		},
+	}, nil)
+	if errMsg != "" {
+		t.Fatalf("unexpected error: %s", errMsg)
+	}
+	if len(cols) != 2 || cols[0].Name != "Key" || cols[1].Name != "Value" {
+		t.Fatalf("unexpected columns: %+v", cols)
+	}
+	if affected != 3 || len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got affected=%d rows=%v", affected, rows)
+	}
+	if !reflect.DeepEqual(rows[0], []any{"a", "1"}) {
+		t.Errorf("rows[0] = %v, want [a 1]", rows[0])
+	}
+	if !reflect.DeepEqual(rows[1], []any{"b", "2"}) {
+		t.Errorf("rows[1] = %v, want [b 2]", rows[1])
+	}
+	if rows[2][0] != "nested" || rows[2][1] != `{"x":["p","q"]}` {
+		t.Errorf("rows[2] = %v, want [nested {\"x\":[\"p\",\"q\"]}]", rows[2])
+	}
+
+	// 2. float64 finite, +Inf, -Inf, NaN
+	_, fRows, _, _ := formatRedisResult("ZSCORE", float64(3.14), nil)
+	if !reflect.DeepEqual(fRows, [][]any{{float64(3.14)}}) {
+		t.Errorf("float64(3.14) = %v", fRows)
+	}
+	_, infRows, _, _ := formatRedisResult("ZSCORE", math.Inf(1), nil)
+	if !reflect.DeepEqual(infRows, [][]any{{"+inf"}}) {
+		t.Errorf("+Inf = %v", infRows)
+	}
+	_, negInfRows, _, _ := formatRedisResult("ZSCORE", math.Inf(-1), nil)
+	if !reflect.DeepEqual(negInfRows, [][]any{{"-inf"}}) {
+		t.Errorf("-Inf = %v", negInfRows)
+	}
+	_, nanRows, _, _ := formatRedisResult("ZSCORE", math.NaN(), nil)
+	if !reflect.DeepEqual(nanRows, [][]any{{"nan"}}) {
+		t.Errorf("NaN = %v", nanRows)
+	}
+
+	// 3. *big.Int
+	_, bigRows, _, _ := formatRedisResult("GET", big.NewInt(999), nil)
+	if !reflect.DeepEqual(bigRows, [][]any{{"999"}}) {
+		t.Errorf("big.Int = %v", bigRows)
+	}
+
+	// 4. SCAN result [cursor, [k1, k2]]
+	scanCols, scanRows, scanAffected, _ := formatRedisResult("SCAN", []any{"42", []any{"k1", "k2"}}, nil)
+	if len(scanCols) != 3 || scanCols[0].Name != "Cursor" || scanCols[1].Name != "#" || scanCols[2].Name != "Member/Key" {
+		t.Fatalf("unexpected SCAN columns: %+v", scanCols)
+	}
+	if scanAffected != 2 || len(scanRows) != 2 {
+		t.Fatalf("expected 2 SCAN rows, got affected=%d rows=%v", scanAffected, scanRows)
+	}
+	if !reflect.DeepEqual(scanRows[0], []any{"42", 1, "k1"}) || !reflect.DeepEqual(scanRows[1], []any{"42", 2, "k2"}) {
+		t.Errorf("unexpected SCAN rows: %v", scanRows)
+	}
+}
+
+func TestExtractKeyNameWithDotsSpacesSemicolons(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{input: `"ratelimit:192.168.1.1"`, expected: "ratelimit:192.168.1.1"},
+		{input: `"db0"."ratelimit:192.168.1.1"`, expected: "ratelimit:192.168.1.1"},
+		{input: "`db0`.`user.keys`", expected: "user.keys"},
+		{input: `"my key;v1"`, expected: "my key;v1"},
+		{input: `app.config`, expected: "app.config"},
+		{input: `db0.mykey`, expected: "mykey"},
+		{input: `rate:1.2.3.4`, expected: "rate:1.2.3.4"},
+	}
+	for _, tt := range tests {
+		actual := extractKeyName(tt.input)
+		if actual != tt.expected {
+			t.Errorf("extractKeyName(%q) = %q, expected %q", tt.input, actual, tt.expected)
+		}
+	}
+}
+
+func TestExecuteSelectStarOnDottedAndSpacedKey(t *testing.T) {
+	srv := newMockRedisServer(t)
+	srv.kv["ratelimit:192.168.1.1"] = "99"
+	srv.kv["my key;v1"] = "hello"
+	srv.types["user.keys"] = "string"
+	srv.kv["user.keys"] = "not-the-keys-list"
+
+	drv, err := NewRedisDriverWithOptions(&goredis.Options{Addr: srv.addr()}, false)
+	if err != nil {
+		t.Fatalf("NewRedisDriverWithOptions: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+
+	res1, err := drv.Execute(ctx, driver.QueryRequest{Database: "db0", SQL: `SELECT * FROM "ratelimit:192.168.1.1"`})
+	if err != nil {
+		t.Fatalf("Execute dotted key: %v", err)
+	}
+	if len(res1.Rows) != 1 || res1.Rows[0][0] != "ratelimit:192.168.1.1" || res1.Rows[0][1] != "99" {
+		t.Fatalf("unexpected rows for dotted key: %v", res1.Rows)
+	}
+
+	res2, err := drv.Execute(ctx, driver.QueryRequest{Database: "db0", SQL: `SELECT * FROM "my key;v1"`})
+	if err != nil {
+		t.Fatalf("Execute spaced/semicolon key: %v", err)
+	}
+	if len(res2.Rows) != 1 || res2.Rows[0][0] != "my key;v1" || res2.Rows[0][1] != "hello" {
+		t.Fatalf("unexpected rows for spaced/semicolon key: %v", res2.Rows)
+	}
+
+	res3, err := drv.Execute(ctx, driver.QueryRequest{Database: "db0", SQL: `SELECT COUNT(*) FROM "my key;v1"`})
+	if err != nil {
+		t.Fatalf("Execute COUNT(*) spaced/semicolon key: %v", err)
+	}
+	if len(res3.Rows) != 1 || res3.Rows[0][0] != int64(1) {
+		t.Fatalf("unexpected COUNT(*) rows: %v", res3.Rows)
+	}
+
+	// Key named "user.keys" must not be treated as the database "keys" list view
+	st, err := drv.GetTableStructure(ctx, "db0", "db0", "user.keys")
+	if err != nil {
+		t.Fatalf("GetTableStructure('user.keys'): %v", err)
+	}
+	if st.Name != "user.keys" || len(st.Columns) != 4 {
+		t.Fatalf("GetTableStructure('user.keys') misidentified table: %+v", st)
+	}
+}
+
+func TestExecuteKeysListQueryWithGlobPatterns(t *testing.T) {
+	srv := newMockRedisServer(t)
+	srv.scanKeys = []string{"user:1", "apikey:abc", "my_session_1", "other"}
+	srv.types["user:1"] = "hash"
+	srv.types["apikey:abc"] = "string"
+	srv.types["my_session_1"] = "string"
+	srv.types["other"] = "string"
+
+	drv, err := NewRedisDriverWithOptions(&goredis.Options{Addr: srv.addr()}, false)
+	if err != nil {
+		t.Fatalf("NewRedisDriverWithOptions: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	cases := []struct {
+		sql      string
+		wantKeys []string
+	}{
+		{sql: `SELECT * FROM keys WHERE (key LIKE 'user:*')`, wantKeys: []string{"user:1"}},
+		{sql: `SELECT * FROM keys WHERE (key MATCH 'apikey:*')`, wantKeys: []string{"apikey:abc"}},
+		{sql: `SELECT * FROM keys WHERE (key LIKE '*session*')`, wantKeys: []string{"my_session_1"}},
+		{sql: `SELECT * FROM keys WHERE (key LIKE 'u?er:[0-9]')`, wantKeys: []string{"user:1"}},
+		{sql: `SELECT * FROM keys WHERE (type = 'hash')`, wantKeys: []string{"user:1"}},
+	}
+
+	for _, tc := range cases {
+		res, err := drv.Execute(ctx, driver.QueryRequest{Database: "db0", SQL: tc.sql})
+		if err != nil {
+			t.Fatalf("Execute(%q): %v", tc.sql, err)
+		}
+		var got []string
+		for _, r := range res.Rows {
+			got = append(got, fmt.Sprint(r[0]))
+		}
+		if !reflect.DeepEqual(got, tc.wantKeys) {
+			t.Errorf("Execute(%q) keys = %v, want %v", tc.sql, got, tc.wantKeys)
+		}
+	}
+}
+
+func TestApplyChangesAllCollectionTypes(t *testing.T) {
+	srv := newMockRedisServer(t)
+	srv.types["myhash"] = "hash"
+	srv.types["mylist"] = "list"
+	srv.types["myset"] = "set"
+	srv.types["myzset"] = "zset"
+	srv.types["myjson"] = "ReJSON-RL"
+	srv.types["mystream"] = "stream"
+
+	drv, err := NewRedisDriverWithOptions(&goredis.Options{Addr: srv.addr()}, false)
+	if err != nil {
+		t.Fatalf("NewRedisDriverWithOptions: %v", err)
+	}
+	defer drv.Close()
+	ctx := context.Background()
+
+	// 1. Hash insert & update with field rename
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "myhash", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"field": "f1", "value": "v1"}},
+		{Type: "update", PrimaryKey: map[string]any{"field": "f1"}, Changes: map[string]any{"field": "f2"}},
+	}); err != nil || n != 2 {
+		t.Fatalf("Hash ApplyChanges failed: n=%d err=%v", n, err)
+	}
+
+	// 2. List insert & update
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "mylist", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"value": "item1"}},
+		{Type: "update", PrimaryKey: map[string]any{"index": 0}, Changes: map[string]any{"value": "item1_edited"}},
+	}); err != nil || n != 2 {
+		t.Fatalf("List ApplyChanges failed: n=%d err=%v", n, err)
+	}
+
+	// 3. Set insert & update
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "myset", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"member": "m1"}},
+		{Type: "update", PrimaryKey: map[string]any{"member": "m1"}, Changes: map[string]any{"member": "m2"}},
+	}); err != nil || n != 2 {
+		t.Fatalf("Set ApplyChanges failed: n=%d err=%v", n, err)
+	}
+
+	// 4. ZSet insert & update
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "myzset", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"member": "alice", "score": 100}},
+		{Type: "update", PrimaryKey: map[string]any{"member": "alice"}, Changes: map[string]any{"score": 250}},
+	}); err != nil || n != 2 {
+		t.Fatalf("ZSet ApplyChanges failed: n=%d err=%v", n, err)
+	}
+
+	// 5. JSON update (JSON.SET) and invalid JSON rejection
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "myjson", []driver.RowChange{
+		{Type: "update", PrimaryKey: map[string]any{"path": "$"}, Changes: map[string]any{"value": `{"a":1}`}},
+	}); err != nil || n != 1 {
+		t.Fatalf("JSON ApplyChanges failed: n=%d err=%v", n, err)
+	}
+	if _, err := drv.ApplyChanges(ctx, "db0", "db0", "myjson", []driver.RowChange{
+		{Type: "update", PrimaryKey: map[string]any{"path": "$"}, Changes: map[string]any{"value": `{not-json`}},
+	}); err == nil {
+		t.Fatalf("expected error for invalid JSON value")
+	}
+
+	// 6. Stream insert (XADD) and immutable update rejection
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "mystream", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"id": "*", "fields": `{"event":"login"}`}},
+	}); err != nil || n != 1 {
+		t.Fatalf("Stream insert failed: n=%d err=%v", n, err)
+	}
+	if _, err := drv.ApplyChanges(ctx, "db0", "db0", "mystream", []driver.RowChange{
+		{Type: "update", PrimaryKey: map[string]any{"id": "1-0"}, Changes: map[string]any{"fields": `{"event":"logout"}`}},
+	}); err == nil {
+		t.Fatalf("expected error for stream in-place update")
+	}
+
+	// 7. RediSearch insert
+	if n, err := drv.ApplyChanges(ctx, "db0", "db0", "idx:users", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"_key": "doc:1", "name": "Alice"}},
+	}); err != nil || n != 1 {
+		t.Fatalf("RediSearch insert failed: n=%d err=%v", n, err)
+	}
+
+	// Verify key commands were sent
+	recorded := srv.recorded()
+	wantCmds := map[string]bool{
+		"HSET":     false,
+		"HDEL":     false,
+		"RPUSH":    false,
+		"LSET":     false,
+		"SADD":     false,
+		"SREM":     false,
+		"ZADD":     false,
+		"JSON.SET": false,
+		"XADD":     false,
+	}
+	for _, cmd := range recorded {
+		upper := strings.ToUpper(cmd[0])
+		if _, ok := wantCmds[upper]; ok {
+			wantCmds[upper] = true
+		}
+	}
+	for k, seen := range wantCmds {
+		if !seen {
+			t.Errorf("expected command %s to be sent, recorded=%v", k, recorded)
+		}
 	}
 }
 

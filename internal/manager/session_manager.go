@@ -486,7 +486,11 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 
 		return redisdriver.NewRedisDriverWithOptions(redisOpts, cfg.IsReadOnly)
 	case "mssql", "sqlserver":
-		return mssql.NewMSSQLDriver(buildMSSQLDSN(cfg, host, port))
+		dsn, err := buildMSSQLDSN(cfg, host, port)
+		if err != nil {
+			return nil, err
+		}
+		return mssql.NewMSSQLDriver(dsn)
 	case "mongodb", "mongo":
 		return buildMongoDriver(cfg, host, port)
 	case "qdrant":
@@ -619,42 +623,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 		u.RawQuery = q.Encode()
 		return clickhouse.NewClickHouseDriverWithOptions(u.String(), tlsCfg, cfg.IsReadOnly)
 	case "oracle":
-		connStr := strings.TrimSpace(cfg.Host)
-		dbName := strings.TrimSpace(cfg.DatabaseName)
-		if dbName == "" {
-			dbName = "ORCL"
-		}
-		if strings.HasPrefix(connStr, "oracle://") {
-			if cfg.SSHEnabled && host != "" && port > 0 {
-				if u, perr := url.Parse(connStr); perr == nil {
-					u.Host = net.JoinHostPort(host, strconv.Itoa(port))
-					connStr = u.String()
-				}
-			}
-			return oracle.NewOracleDriverWithOptions(connStr, dbName, cfg.IsReadOnly)
-		}
-		if port <= 0 {
-			port = 1521
-		}
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		urlOptions := map[string]string{
-			"CONNECTION TIMEOUT": "10",
-		}
-		oraSSL := strings.ToLower(strings.TrimSpace(cfg.SSLMode))
-		if oraSSL != "" && oraSSL != "disable" && oraSSL != "disabled" {
-			urlOptions["SSL"] = "true"
-			if oraSSL == "require" || oraSSL == "required" {
-				urlOptions["SSL Verify"] = "false"
-			} else {
-				urlOptions["SSL Verify"] = "true"
-			}
-			if strings.TrimSpace(cfg.SSLCAPath) != "" {
-				urlOptions["WALLET"] = strings.TrimSpace(cfg.SSLCAPath)
-			}
-		}
-		dsn := go_ora.BuildUrl(host, port, dbName, cfg.Username, cfg.Password, urlOptions)
+		dsn, dbName := buildOracleDSN(cfg, host, port)
 		return oracle.NewOracleDriverWithOptions(dsn, dbName, cfg.IsReadOnly)
 	default:
 		return nil, fmt.Errorf("unsupported driver: %s", cfg.Driver)
@@ -702,7 +671,7 @@ func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 					remotePort = p
 				}
 			} else if remotePort <= 0 {
-				switch u.Scheme {
+				switch strings.ToLower(u.Scheme) {
 				case "https":
 					remotePort = 443
 				case "http":
@@ -728,6 +697,9 @@ func resolveSSHRemoteTarget(cfg store.ConnectionConfig) (string, int) {
 		case "mysql", "mariadb":
 			remotePort = 3306
 		case "mssql", "sqlserver":
+			if i := strings.IndexByte(remoteHost, '\\'); i >= 0 {
+				remoteHost = strings.TrimSpace(remoteHost[:i])
+			}
 			remotePort = 1433
 		case "oracle":
 			remotePort = 1521
@@ -777,13 +749,92 @@ type mongoConnectionOptions struct {
 	LegacyReadPreference string `json:"mongoReadPreference"`
 }
 
-func buildMSSQLDSN(cfg store.ConnectionConfig, host string, port int) string {
-	if port <= 0 {
-		port = 1433
+func hasQueryParamCI(q url.Values, key string) bool {
+	for k := range q {
+		if strings.EqualFold(k, key) {
+			return true
+		}
 	}
+	return false
+}
+
+func buildOracleDSN(cfg store.ConnectionConfig, host string, port int) (string, string) {
+	connStr := strings.TrimSpace(cfg.Host)
+	dbName := strings.TrimSpace(cfg.DatabaseName)
+	if dbName == "" {
+		dbName = "ORCL"
+	}
+	oraSSL := strings.ToLower(strings.TrimSpace(cfg.SSLMode))
+	sslEnabled := oraSSL != "" && oraSSL != "disable" && oraSSL != "disabled"
+	sslVerify := "true"
+	if oraSSL == "require" || oraSSL == "required" {
+		sslVerify = "false"
+	}
+	walletPath := strings.TrimSpace(cfg.SSLCAPath)
+
+	if strings.HasPrefix(strings.ToLower(connStr), "oracle://") {
+		if u, perr := url.Parse(connStr); perr == nil {
+			if cfg.SSHEnabled && host != "" && port > 0 {
+				bareHost := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+				u.Host = net.JoinHostPort(bareHost, strconv.Itoa(port))
+			}
+			if sslEnabled {
+				q := u.Query()
+				if !hasQueryParamCI(q, "SSL") {
+					q.Set("SSL", "true")
+				}
+				if !hasQueryParamCI(q, "SSL Verify") {
+					q.Set("SSL Verify", sslVerify)
+				}
+				if walletPath != "" && !hasQueryParamCI(q, "WALLET") {
+					q.Set("WALLET", walletPath)
+				}
+				u.RawQuery = q.Encode()
+			}
+			connStr = u.String()
+		}
+		return connStr, dbName
+	}
+
+	if port <= 0 {
+		port = 1521
+	}
+	host = strings.TrimSpace(host)
 	if host == "" {
 		host = "127.0.0.1"
 	}
+	urlOptions := map[string]string{
+		"CONNECTION TIMEOUT": "10",
+	}
+	if sslEnabled {
+		urlOptions["SSL"] = "true"
+		urlOptions["SSL Verify"] = sslVerify
+		if walletPath != "" {
+			urlOptions["WALLET"] = walletPath
+		}
+	}
+	dsn := go_ora.BuildUrl(host, port, dbName, cfg.Username, cfg.Password, urlOptions)
+	return dsn, dbName
+}
+
+func buildMSSQLDSN(cfg store.ConnectionConfig, host string, port int) (string, error) {
+	if cfg.SSHEnabled && strings.Contains(cfg.Host, "\\") && cfg.Port <= 0 {
+		return "", fmt.Errorf("named instance via SSH requires an explicit port")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	var instance string
+	if i := strings.IndexByte(host, '\\'); i >= 0 {
+		instance = strings.TrimSpace(host[i+1:])
+		host = strings.TrimSpace(host[:i])
+		if host == "" {
+			host = "127.0.0.1"
+		}
+	}
+	bareHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+
 	dbName := strings.TrimSpace(cfg.DatabaseName)
 	if dbName == "" {
 		dbName = "master"
@@ -791,7 +842,19 @@ func buildMSSQLDSN(cfg store.ConnectionConfig, host string, port int) string {
 
 	u := &url.URL{
 		Scheme: "sqlserver",
-		Host:   fmt.Sprintf("%s:%d", host, port),
+	}
+	if instance != "" && port <= 0 {
+		if strings.Contains(bareHost, ":") {
+			u.Host = "[" + bareHost + "]"
+		} else {
+			u.Host = bareHost
+		}
+		u.Path = "/" + instance
+	} else {
+		if port <= 0 {
+			port = 1433
+		}
+		u.Host = net.JoinHostPort(bareHost, strconv.Itoa(port))
 	}
 	if cfg.Username != "" || cfg.Password != "" {
 		u.User = url.UserPassword(cfg.Username, cfg.Password)
@@ -829,7 +892,7 @@ func buildMSSQLDSN(cfg store.ConnectionConfig, host string, port int) string {
 	}
 
 	u.RawQuery = q.Encode()
-	return u.String()
+	return u.String(), nil
 }
 
 func buildMongoDriver(cfg store.ConnectionConfig, host string, port int) (driver.DatabaseDriver, error) {

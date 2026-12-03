@@ -40,6 +40,7 @@ interface DatabaseUser {
   storage?: string;
   defaultRolesAll?: boolean;
   isSuperuser?: boolean;
+  isSystem?: boolean;
   canLogin?: boolean;
   canCreateDb?: boolean;
   canCreateRole?: boolean;
@@ -106,6 +107,154 @@ const CLICKHOUSE_PRIVILEGES = [
   'ALL',
 ];
 
+const ORACLE_PRIVILEGES = [
+  'CREATE SESSION',
+  'CREATE TABLE',
+  'CREATE VIEW',
+  'CREATE SEQUENCE',
+  'CREATE PROCEDURE',
+  'CREATE TRIGGER',
+  'CONNECT',
+  'RESOURCE',
+  'DBA',
+];
+
+const ORACLE_SYSTEM_USERS = new Set([
+  'SYS',
+  'SYSTEM',
+  'OUTLN',
+  'AUDSYS',
+  'DBSNMP',
+  'XDB',
+  'WMSYS',
+  'CTXSYS',
+  'MDSYS',
+  'ANONYMOUS',
+  'SYSRAC',
+  'SYSBACKUP',
+  'SYSDG',
+  'SYSKM',
+  'SYS$UMF',
+  'GSMADMIN_INTERNAL',
+  'ORDDATA',
+  'ORDSYS',
+  'SI_INFORMTN_SCHEMA',
+  'OLAPSYS',
+  'LBACSYS',
+  'DVSYS',
+  'DVF',
+  'APPQOSSYS',
+  'OJVMSYS',
+  'GGSYS',
+  'REMOTE_SCHEDULER_AGENT',
+  'XS$NULL',
+  'DBSFWUSER',
+]);
+
+function isOracleSystemUser(u: Pick<DatabaseUser, 'username' | 'isSystem'>): boolean {
+  return Boolean(u.isSystem || ORACLE_SYSTEM_USERS.has(u.username.toUpperCase()));
+}
+
+export function parseRedisAclListRows(rows: any[][]): DatabaseUser[] {
+  return (rows || [])
+    .filter(Boolean)
+    .map((r: any) => {
+      const raw = Array.isArray(r) ? (r.length >= 2 ? r[1] : r[0]) : r;
+      const line = String(raw ?? '').trim();
+      const match = line.match(/^user\s+(\S+)(?:\s+(.*))?$/);
+      const uname = match ? match[1] : (line.split(/\s+/)[1] || line);
+      const rest = match ? (match[2] || '') : line;
+      const restTokens = rest.split(/\s+/).filter(Boolean);
+      const isOff = restTokens.includes('off');
+      const isAll = restTokens.includes('+@all') || restTokens.includes('allcommands');
+      return {
+        username: uname,
+        isLocked: isOff,
+        canLogin: !isOff,
+        isSuperuser: isAll,
+        plugin: restTokens.slice(0, 4).join(' '),
+      };
+    })
+    .filter((u) => u.username.length > 0);
+}
+
+async function buildPostgresScramVerifier(password: string): Promise<string> {
+  const enc = new TextEncoder();
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const iterations = 4096;
+
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(password),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const saltedBits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    baseKey,
+    256
+  );
+
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    saltedBits,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const clientKey = await crypto.subtle.sign('HMAC', hmacKey, enc.encode('Client Key'));
+  const storedKey = await crypto.subtle.digest('SHA-256', clientKey);
+  const serverKey = await crypto.subtle.sign('HMAC', hmacKey, enc.encode('Server Key'));
+
+  const toBase64 = (buf: ArrayBuffer | Uint8Array): string => {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin);
+  };
+
+  return `SCRAM-SHA-256$${iterations}:${toBase64(salt)}$${toBase64(storedKey)}:${toBase64(serverKey)}`;
+}
+
+async function buildPostgresPasswordValue(
+  connectionId: string,
+  database: string,
+  schema: string,
+  password: string
+): Promise<string> {
+  try {
+    const res = await QueryService.ExecuteQuery({
+      executionId: `pg-pw-enc-${Date.now()}`,
+      skipHistory: true,
+      connectionId,
+      database,
+      schema,
+      sql: 'SHOW password_encryption;',
+      limit: 1,
+      offset: 0,
+    } as any);
+    const encMethod = String(res?.rows?.[0]?.[0] ?? '').trim().toLowerCase();
+    if (encMethod === 'md5') {
+      return password;
+    }
+  } catch {
+    // Default to SCRAM-SHA-256 client-side verifier if SHOW password_encryption fails
+  }
+
+  try {
+    if (typeof crypto !== 'undefined' && Boolean(crypto.subtle)) {
+      return await buildPostgresScramVerifier(password);
+    }
+  } catch {
+    // Fallback if Web Crypto is unavailable
+  }
+  return password;
+}
+
 async function buildClickHouseSha256AuthClause(password: string): Promise<string> {
   const saltBytes = new Uint8Array(32);
   crypto.getRandomValues(saltBytes);
@@ -162,6 +311,9 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
     mysqlRequireSsl: boolean;
     mysqlPasswordExpire: boolean;
     mysqlAccountLock: boolean;
+    // Oracle specific
+    oracleTablespace: string;
+    oracleQuota: string;
     isExecuting: boolean;
   }>({
     isOpen: false,
@@ -180,6 +332,8 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
     mysqlRequireSsl: false,
     mysqlPasswordExpire: false,
     mysqlAccountLock: false,
+    oracleTablespace: 'USERS',
+    oracleQuota: 'UNLIMITED',
     isExecuting: false,
   });
 
@@ -403,6 +557,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         }
       } else if (connection.driver === 'oracle') {
         let res: any = null;
+        let hasMaintainedCol = true;
         try {
           res = await QueryService.ExecuteQuery({
             executionId: execId,
@@ -410,32 +565,49 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
             connectionId: connection.id,
             database: targetDb,
             schema: targetSchema,
-            sql: `SELECT USERNAME, ACCOUNT_STATUS FROM DBA_USERS ORDER BY USERNAME`,
+            sql: `SELECT USERNAME, ACCOUNT_STATUS, ORACLE_MAINTAINED FROM DBA_USERS ORDER BY USERNAME`,
             limit: 500,
             offset: 0,
           } as any);
         } catch {
-          res = await QueryService.ExecuteQuery({
-            executionId: `${execId}-all`,
-            skipHistory: true,
-            connectionId: connection.id,
-            database: targetDb,
-            schema: targetSchema,
-            sql: `SELECT USERNAME, 'OPEN' FROM ALL_USERS ORDER BY USERNAME`,
-            limit: 500,
-            offset: 0,
-          } as any);
+          hasMaintainedCol = false;
+          try {
+            res = await QueryService.ExecuteQuery({
+              executionId: `${execId}-dba`,
+              skipHistory: true,
+              connectionId: connection.id,
+              database: targetDb,
+              schema: targetSchema,
+              sql: `SELECT USERNAME, ACCOUNT_STATUS FROM DBA_USERS ORDER BY USERNAME`,
+              limit: 500,
+              offset: 0,
+            } as any);
+          } catch {
+            res = await QueryService.ExecuteQuery({
+              executionId: `${execId}-all`,
+              skipHistory: true,
+              connectionId: connection.id,
+              database: targetDb,
+              schema: targetSchema,
+              sql: `SELECT USERNAME, 'OPEN' FROM ALL_USERS ORDER BY USERNAME`,
+              limit: 500,
+              offset: 0,
+            } as any);
+          }
         }
 
         if (res && res.rows) {
           const parsed: DatabaseUser[] = (res.rows as any[]).filter(Boolean).map((r: any) => {
+            const uname = String(r[0] ?? '');
             const status = String(r[1] ?? 'OPEN');
+            const oracleMaintained = hasMaintainedCol ? String(r[2] ?? '').toUpperCase() === 'Y' : false;
             const locked = status.toUpperCase().includes('LOCKED');
             return {
-              username: String(r[0] ?? ''),
+              username: uname,
               plugin: status,
               isLocked: locked,
               canLogin: !locked,
+              isSystem: isOracleSystemUser({ username: uname, isSystem: oracleMaintained }),
             };
           });
           setUsers(parsed);
@@ -453,23 +625,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         } as any);
 
         if (res && res.rows) {
-          const parsed: DatabaseUser[] = (res.rows as any[])
-            .filter(Boolean)
-            .map((r: any) => {
-              const line = String(r[0] ?? '');
-              const parts = line.split(/\s+/);
-              const uname = parts[1] || line;
-              const isOff = parts.includes('off');
-              const isAll = parts.includes('+@all') || parts.includes('allcommands');
-              return {
-                username: uname,
-                isLocked: isOff,
-                canLogin: !isOff,
-                isSuperuser: isAll,
-                plugin: parts.slice(2, 5).join(' '),
-              };
-            });
-          setUsers(parsed);
+          setUsers(parseRedisAclListRows(res.rows as any[][]));
         }
       }
     } catch (err: any) {
@@ -504,6 +660,8 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       mysqlRequireSsl: false,
       mysqlPasswordExpire: false,
       mysqlAccountLock: false,
+      oracleTablespace: 'USERS',
+      oracleQuota: 'UNLIMITED',
       isExecuting: false,
     });
   };
@@ -524,6 +682,11 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
             pgCreateDb: preset === 'admin',
             pgCreateRole: preset === 'admin',
             pgCanLogin: true,
+          }
+        : {}),
+      ...(connection?.driver === 'oracle'
+        ? {
+            oracleQuota: preset === 'readonly' ? 'NONE' : 'UNLIMITED',
           }
         : {}),
     }));
@@ -601,7 +764,16 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       } else if (connection.driver === 'postgres') {
         const pgUser = quoteSqlIdentifier('postgres', uname);
         const pgSchema = quoteSqlIdentifier('postgres', targetSchema);
-        const passClause = createModal.password ? ` PASSWORD '${createModal.password.replace(/'/g, "''")}'` : '';
+        let passClause = '';
+        if (createModal.password) {
+          const safePgPassword = await buildPostgresPasswordValue(
+            connection.id,
+            targetDb,
+            targetSchema,
+            createModal.password
+          );
+          passClause = ` PASSWORD '${safePgPassword.replace(/'/g, "''")}'`;
+        }
         const loginClause = createModal.pgCanLogin ? ' LOGIN' : ' NOLOGIN';
         const superClause = createModal.pgSuperuser ? ' SUPERUSER' : ' NOSUPERUSER';
         const dbClause = createModal.pgCreateDb ? ' CREATEDB' : ' NOCREATEDB';
@@ -636,12 +808,18 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       } else if (connection.driver === 'oracle') {
         const orclUser = quoteSqlIdentifier('oracle', uname);
         const safePass = createModal.password.replace(/"/g, '""');
-        const createSql = `CREATE USER ${orclUser} IDENTIFIED BY "${safePass}"`;
+        const tsName = createModal.oracleTablespace.trim() || 'USERS';
+        const tsIdent = quoteSqlIdentifier('oracle', tsName);
+        const quotaVal = (createModal.oracleQuota || '').trim().toUpperCase();
+        const validQuota = quotaVal === 'UNLIMITED' || /^\d+[KMGTP]?$/.test(quotaVal) ? quotaVal : '';
+        const tablespaceClause = ` DEFAULT TABLESPACE ${tsIdent}`;
+        const quotaClause = validQuota ? ` QUOTA ${validQuota} ON ${tsIdent}` : '';
+        const createSql = `CREATE USER ${orclUser} IDENTIFIED BY "${safePass}"${tablespaceClause}${quotaClause}`;
         const grantSql =
           createModal.preset === 'admin'
             ? `GRANT CONNECT, RESOURCE, DBA TO ${orclUser}`
             : createModal.preset === 'readwrite'
-            ? `GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE TO ${orclUser}`
+            ? `GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE TO ${orclUser}`
             : `GRANT CREATE SESSION TO ${orclUser}`;
 
         await QueryService.ExecuteQuery({
@@ -753,6 +931,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       alertWarning(
         `User "${u.username}" is defined in users.xml (read-only storage) and cannot be modified via SQL.`,
         'Read-Only User'
+      );
+      return;
+    }
+    if (connection.driver === 'oracle' && isOracleSystemUser(u)) {
+      alertWarning(
+        `Oracle system account "${u.username}" is protected and cannot have its privileges modified here.`,
+        'System User Protected'
       );
       return;
     }
@@ -886,6 +1071,88 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         }));
       } catch (err: any) {
         console.warn('Could not load ClickHouse grants:', err);
+        setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
+      }
+    } else if (connection.driver === 'oracle') {
+      try {
+        const safeOrclUser = u.username.replace(/'/g, "''");
+        const [sysRes, roleRes] = await Promise.allSettled([
+          QueryService.ExecuteQuery({
+            executionId: `orcl-sys-${Date.now()}`,
+            skipHistory: true,
+            connectionId: connection.id,
+            database: connection.databaseName || '',
+            schema: '',
+            sql: `SELECT PRIVILEGE FROM DBA_SYS_PRIVS WHERE GRANTEE = '${safeOrclUser}'`,
+            limit: 200,
+            offset: 0,
+          } as any),
+          QueryService.ExecuteQuery({
+            executionId: `orcl-role-${Date.now()}`,
+            skipHistory: true,
+            connectionId: connection.id,
+            database: connection.databaseName || '',
+            schema: '',
+            sql: `SELECT GRANTED_ROLE FROM DBA_ROLE_PRIVS WHERE GRANTEE = '${safeOrclUser}'`,
+            limit: 200,
+            offset: 0,
+          } as any),
+        ]);
+
+        const sysPrivs =
+          sysRes.status === 'fulfilled'
+            ? ((sysRes.value?.rows || []) as any[]).filter(Boolean).map((r: any) => String(r[0] ?? '').toUpperCase())
+            : [];
+        const roles =
+          roleRes.status === 'fulfilled'
+            ? ((roleRes.value?.rows || []) as any[]).filter(Boolean).map((r: any) => String(r[0] ?? '').toUpperCase())
+            : [];
+
+        const allGrants = Array.from(new Set([...sysPrivs, ...roles].filter(Boolean)));
+        const detectedPrivs = allGrants.filter((p) => ORACLE_PRIVILEGES.includes(p));
+
+        setPermissionModal((prev) => ({
+          ...prev,
+          rawGrants: allGrants,
+          selectedPrivileges: detectedPrivs,
+          isLoadingGrants: false,
+        }));
+      } catch (err: any) {
+        console.warn('Could not load Oracle privileges:', err);
+        setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
+      }
+    } else if (connection.driver === 'redis') {
+      try {
+        const res = await QueryService.ExecuteQuery({
+          executionId: `redis-acl-${Date.now()}`,
+          skipHistory: true,
+          connectionId: connection.id,
+          database: 'db0',
+          schema: 'db0',
+          sql: `ACL GETUSER ${quoteRedisArg(u.username)}`,
+          limit: 100,
+          offset: 0,
+        } as any);
+        const rawLines = ((res?.rows || []) as any[])
+          .filter(Boolean)
+          .map((r: any) => (Array.isArray(r) ? (r.length >= 2 ? `${r[0]}: ${r[1]}` : String(r[0] ?? '')) : String(r)));
+        const joined = rawLines.join(' ');
+        const detectedPrivs: string[] = [];
+        if (u.isSuperuser || /\+@all\b/i.test(joined)) {
+          detectedPrivs.push('+@all');
+        } else {
+          if (/\+@read\b/i.test(joined) || !/-\@read\b/i.test(joined)) detectedPrivs.push('+@read');
+          if (/\+@write\b/i.test(joined)) detectedPrivs.push('+@write');
+        }
+        setPermissionModal((prev) => ({
+          ...prev,
+          rawGrants: rawLines,
+          selectedPrivileges: detectedPrivs,
+          pgCanLogin: !u.isLocked,
+          isLoadingGrants: false,
+        }));
+      } catch (err: any) {
+        console.warn('Could not load Redis ACL details:', err);
         setPermissionModal((prev) => ({ ...prev, isLoadingGrants: false }));
       }
     } else {
@@ -1025,6 +1292,70 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         } as any);
 
         alertSuccess(`Permissions updated for ClickHouse user "${user.username}".`, 'Permissions Updated');
+      } else if (connection.driver === 'oracle') {
+        if (isOracleSystemUser(user)) {
+          alertError(`Cannot modify protected Oracle system user "${user.username}".`, 'System User Protected');
+          setPermissionModal((prev) => ({ ...prev, isExecuting: false }));
+          return;
+        }
+        const orclUser = quoteSqlIdentifier('oracle', user.username);
+        const existingManaged = permissionModal.rawGrants.filter((p) => ORACLE_PRIVILEGES.includes(p));
+        const toRevoke = existingManaged.filter((p) => !selectedPrivileges.includes(p));
+        const toGrant = selectedPrivileges.filter((p) => ORACLE_PRIVILEGES.includes(p) && !existingManaged.includes(p));
+
+        if (toRevoke.length > 0) {
+          await QueryService.ExecuteQuery({
+            executionId: `${execId}-revoke`,
+            skipHistory: true,
+            connectionId: connection.id,
+            database: targetDb,
+            schema: '',
+            sql: `REVOKE ${toRevoke.join(', ')} FROM ${orclUser}`,
+            limit: 10,
+            offset: 0,
+          } as any);
+        }
+
+        if (toGrant.length > 0) {
+          await QueryService.ExecuteQuery({
+            executionId: `${execId}-grant`,
+            skipHistory: true,
+            connectionId: connection.id,
+            database: targetDb,
+            schema: '',
+            sql: `GRANT ${toGrant.join(', ')} TO ${orclUser}`,
+            limit: 10,
+            offset: 0,
+          } as any);
+        }
+
+        alertSuccess(`Privileges updated for Oracle user "${user.username}".`, 'Permissions Updated');
+      } else if (connection.driver === 'redis') {
+        if (!user.username || /[\s\0]/.test(user.username)) {
+          alertError('Redis ACL username cannot be empty or contain whitespace or null bytes.', 'Invalid Username');
+          setPermissionModal((prev) => ({ ...prev, isExecuting: false }));
+          return;
+        }
+        const statusFlag = permissionModal.pgCanLogin ? 'on' : 'off';
+        const permFlags = selectedPrivileges.includes('+@all')
+          ? '+@all'
+          : [
+              selectedPrivileges.includes('+@read') ? '+@read' : '-@read',
+              selectedPrivileges.includes('+@write') ? '+@write' : '-@write',
+            ].join(' ');
+        const sql = `ACL SETUSER ${quoteRedisArg(user.username)} ${statusFlag} ~* &* ${permFlags}`;
+        await QueryService.ExecuteQuery({
+          executionId: execId,
+          skipHistory: true,
+          connectionId: connection.id,
+          database: 'db0',
+          schema: 'db0',
+          sql,
+          limit: 10,
+          offset: 0,
+        } as any);
+
+        alertSuccess(`ACL rules updated for Redis user "${user.username}".`, 'Permissions Updated');
       }
 
       setPermissionModal((prev) => ({ ...prev, isOpen: false, isExecuting: false }));
@@ -1078,6 +1409,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       );
       return;
     }
+    if (connection?.driver === 'oracle' && isOracleSystemUser(u)) {
+      alertWarning(
+        `Oracle system account "${u.username}" is protected and cannot have its password changed here.`,
+        'System User Protected'
+      );
+      return;
+    }
     setPasswordModal({
       isOpen: true,
       user: u,
@@ -1110,7 +1448,13 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         sql = `ALTER USER ${quoteMySqlAccount(user.username, host)} IDENTIFIED BY ${quoteMySqlString(password)};`;
       } else if (connection.driver === 'postgres') {
         const pgUser = quoteSqlIdentifier('postgres', user.username);
-        sql = `ALTER ROLE ${pgUser} WITH PASSWORD '${password.replace(/'/g, "''")}';`;
+        const safePgPassword = await buildPostgresPasswordValue(
+          connection.id,
+          targetDb,
+          targetSchema,
+          password
+        );
+        sql = `ALTER ROLE ${pgUser} WITH PASSWORD '${safePgPassword.replace(/'/g, "''")}';`;
       } else if (connection.driver === 'mssql') {
         const mssqlUser = quoteSqlIdentifier('mssql', user.username);
         sql = `ALTER LOGIN ${mssqlUser} WITH PASSWORD = '${password.replace(/'/g, "''")}';`;
@@ -1161,6 +1505,14 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
     }
     if (connection.driver === 'postgres' && u.username.startsWith('pg_')) {
       alertError(`Cannot drop predefined PostgreSQL system role "${u.username}".`, 'System Role Protected');
+      return;
+    }
+    if (connection.driver === 'oracle' && isOracleSystemUser(u)) {
+      alertError(`Cannot drop protected Oracle system user "${u.username}".`, 'System User Protected');
+      return;
+    }
+    if (connection.driver === 'redis' && u.username === 'default') {
+      alertError('Cannot delete built-in Redis "default" user.', 'System User Protected');
       return;
     }
 
@@ -1379,6 +1731,12 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                     u.username.toLowerCase() === connection.username.toLowerCase();
                   const isClickHouseReadOnly =
                     connection.driver === 'clickhouse' && !!u.storage && u.storage.toLowerCase().includes('xml');
+                  const isOracleProtected =
+                    connection.driver === 'oracle' && isOracleSystemUser(u);
+                  const isRedisDefault =
+                    connection.driver === 'redis' && u.username === 'default';
+                  const isEditProtected = isClickHouseReadOnly || isOracleProtected;
+                  const isDeleteProtected = isEditProtected || isRedisDefault;
 
                   return (
                     <tr
@@ -1453,9 +1811,22 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                             </>
                           ) : (
                             <>
+                              {isOracleProtected && (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold"
+                                  title="Protected Oracle system account"
+                                >
+                                  <Lock className="h-2.5 w-2.5" /> SYSTEM
+                                </span>
+                              )}
                               {u.isSuperuser && (
                                 <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-rose-500/20 border border-rose-500/30 text-rose-300 font-bold">
                                   SUPERUSER
+                                </span>
+                              )}
+                              {u.isLocked && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-zinc-500/15 border border-zinc-500/30 text-zinc-400">
+                                  LOCKED
                                 </span>
                               )}
                               {u.canLogin && (
@@ -1505,16 +1876,18 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
                           <button
                             type="button"
-                            disabled={isClickHouseReadOnly}
+                            disabled={isEditProtected}
                             onClick={() => handleOpenPermissionModal(u)}
                             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[#22242c] text-zinc-300 border border-[#2b2e3b] transition-colors ${
-                              isClickHouseReadOnly
+                              isEditProtected
                                 ? 'opacity-40 cursor-not-allowed'
                                 : 'hover:bg-[#2c303c] hover:text-white cursor-pointer'
                             }`}
                             title={
                               isClickHouseReadOnly
                                 ? 'Read-only user from users.xml cannot be modified via SQL'
+                                : isOracleProtected
+                                ? 'Protected Oracle system account cannot be modified'
                                 : 'Edit Permissions & Roles'
                             }
                           >
@@ -1524,16 +1897,18 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
                           <button
                             type="button"
-                            disabled={isClickHouseReadOnly}
+                            disabled={isEditProtected}
                             onClick={() => handleOpenPasswordModal(u)}
                             className={`p-1.5 rounded text-zinc-400 transition-colors ${
-                              isClickHouseReadOnly
+                              isEditProtected
                                 ? 'opacity-40 cursor-not-allowed'
                                 : 'hover:text-white hover:bg-[#2d303b] cursor-pointer'
                             }`}
                             title={
                               isClickHouseReadOnly
                                 ? 'Read-only user from users.xml cannot have password changed via SQL'
+                                : isOracleProtected
+                                ? 'Protected Oracle system account cannot have password changed'
                                 : 'Change Password'
                             }
                           >
@@ -1542,16 +1917,20 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
                           <button
                             type="button"
-                            disabled={isClickHouseReadOnly}
+                            disabled={isDeleteProtected}
                             onClick={() => handleDeleteUser(u)}
                             className={`p-1.5 rounded text-zinc-400 transition-colors ${
-                              isClickHouseReadOnly
+                              isDeleteProtected
                                 ? 'opacity-40 cursor-not-allowed'
                                 : 'hover:text-rose-400 hover:bg-[#2d303b] cursor-pointer'
                             }`}
                             title={
                               isClickHouseReadOnly
                                 ? 'Read-only user from users.xml cannot be dropped via SQL'
+                                : isOracleProtected
+                                ? 'Protected Oracle system account cannot be dropped'
+                                : isRedisDefault
+                                ? 'Built-in Redis "default" user cannot be deleted'
                                 : 'Delete User'
                             }
                           >
@@ -1746,8 +2125,11 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                 </div>
               )}
 
-              {/* Privileges Presets (MySQL & PostgreSQL) */}
-              {(isMySQLLike(connection.driver) || connection.driver === 'postgres') && (
+              {/* Privileges Presets (MySQL, PostgreSQL, Oracle, Redis) */}
+              {(isMySQLLike(connection.driver) ||
+                connection.driver === 'postgres' ||
+                connection.driver === 'oracle' ||
+                connection.driver === 'redis') && (
                 <div>
                   <label className="block text-zinc-300 font-medium mb-1">Privilege Preset</label>
                   <div className="grid grid-cols-3 gap-2">
@@ -1788,6 +2170,41 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                       <div className="text-[10px] text-zinc-500">Full Admin</div>
                     </button>
                   </div>
+                </div>
+              )}
+
+              {/* Oracle Options */}
+              {connection.driver === 'oracle' && (
+                <div className="space-y-2.5 border border-[#2c303c] p-2.5 rounded bg-[#14151a]">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-zinc-300 font-medium mb-1">Default Tablespace</label>
+                      <input
+                        type="text"
+                        value={createModal.oracleTablespace}
+                        onChange={(e) => setCreateModal((prev) => ({ ...prev, oracleTablespace: e.target.value }))}
+                        placeholder="USERS"
+                        className="w-full bg-[#131419] px-2.5 py-1.5 rounded text-xs text-zinc-100 border border-[#2c303c] focus:border-blue-500 focus:outline-none font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-300 font-medium mb-1">Tablespace Quota</label>
+                      <select
+                        value={createModal.oracleQuota}
+                        onChange={(e) => setCreateModal((prev) => ({ ...prev, oracleQuota: e.target.value }))}
+                        className="w-full bg-[#131419] px-2.5 py-1.5 rounded text-xs text-zinc-100 border border-[#2c303c] focus:border-blue-500 focus:outline-none font-mono"
+                      >
+                        <option value="UNLIMITED">UNLIMITED</option>
+                        <option value="100M">100M</option>
+                        <option value="500M">500M</option>
+                        <option value="1G">1G</option>
+                        <option value="NONE">None (Read-only)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-zinc-400">
+                    Tip: In Oracle 12c+ CDB root (<code className="font-mono text-zinc-300">CDB$ROOT</code>), common usernames must start with <code className="font-mono text-zinc-300">C##</code>.
+                  </p>
                 </div>
               )}
 
@@ -2235,6 +2652,160 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
                     )
                   )}
                 </>
+              ) : connection.driver === 'oracle' ? (
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="font-semibold text-zinc-300">Oracle System Privileges &amp; Roles</span>
+                      <div className="flex items-center gap-2 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['CREATE SESSION'],
+                            }))
+                          }
+                          className="text-blue-400 hover:underline cursor-pointer"
+                        >
+                          Read Only
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['CREATE SESSION', 'CREATE TABLE', 'CREATE VIEW', 'CREATE SEQUENCE', 'CREATE PROCEDURE'],
+                            }))
+                          }
+                          className="text-blue-400 hover:underline cursor-pointer"
+                        >
+                          Read &amp; Write
+                        </button>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissionModal((prev) => ({
+                              ...prev,
+                              selectedPrivileges: ['CONNECT', 'RESOURCE', 'DBA'],
+                            }))
+                          }
+                          className="text-amber-400 hover:underline cursor-pointer"
+                        >
+                          DBA
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-2.5 bg-[#14151a] rounded border border-[#282a36]">
+                      {ORACLE_PRIVILEGES.map((priv) => {
+                        const isChecked = permissionModal.selectedPrivileges.includes(priv);
+                        return (
+                          <label
+                            key={priv}
+                            className={`flex items-center gap-1.5 p-1 rounded cursor-pointer transition-colors ${
+                              isChecked ? 'text-zinc-100 bg-blue-500/10' : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleTogglePrivilege(priv)}
+                              className="rounded"
+                            />
+                            <span className="truncate text-[11px] font-mono">{priv}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {permissionModal.isLoadingGrants ? (
+                    <div className="text-[11px] text-zinc-400 font-mono">Loading current grants...</div>
+                  ) : (
+                    permissionModal.rawGrants.length > 0 && (
+                      <div>
+                        <span className="text-zinc-400 block mb-1 font-medium">Current Privileges &amp; Roles:</span>
+                        <pre className="p-2 bg-[#101115] rounded border border-[#22242c] font-mono text-[10px] text-zinc-400 overflow-x-auto max-h-24">
+                          {permissionModal.rawGrants.join(', ')}
+                        </pre>
+                      </div>
+                    )
+                  )}
+                </div>
+              ) : connection.driver === 'redis' ? (
+                <div className="space-y-3">
+                  <div className="border border-[#2c303c] p-3 rounded-lg bg-[#14151a]">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={permissionModal.pgCanLogin}
+                        onChange={(e) => setPermissionModal((prev) => ({ ...prev, pgCanLogin: e.target.checked }))}
+                        className="rounded"
+                      />
+                      <div>
+                        <span className="font-semibold text-zinc-200">User Active (on / off)</span>
+                        <p className="text-[10px] text-zinc-500">Enable or disable this Redis ACL user.</p>
+                      </div>
+                    </label>
+                  </div>
+                  <div>
+                    <span className="font-semibold text-zinc-300 block mb-1.5">Redis ACL Command Categories</span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['+@all', '+@read', '+@write'] as const).map((flag) => {
+                        const isChecked =
+                          permissionModal.selectedPrivileges.includes('+@all') ||
+                          permissionModal.selectedPrivileges.includes(flag);
+                        return (
+                          <label
+                            key={flag}
+                            className={`flex items-center gap-1.5 p-2 rounded border cursor-pointer transition-colors ${
+                              isChecked
+                                ? 'border-blue-500/40 bg-blue-500/10 text-zinc-100'
+                                : 'border-[#282a36] bg-[#14151a] text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() =>
+                                setPermissionModal((prev) => {
+                                  if (flag === '+@all') {
+                                    return {
+                                      ...prev,
+                                      selectedPrivileges: prev.selectedPrivileges.includes('+@all') ? [] : ['+@all'],
+                                    };
+                                  }
+                                  const withoutAll = prev.selectedPrivileges.filter((p) => p !== '+@all');
+                                  return {
+                                    ...prev,
+                                    selectedPrivileges: withoutAll.includes(flag)
+                                      ? withoutAll.filter((p) => p !== flag)
+                                      : [...withoutAll, flag],
+                                  };
+                                })
+                              }
+                              className="rounded"
+                            />
+                            <span className="text-[11px] font-mono">{flag}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {permissionModal.isLoadingGrants ? (
+                    <div className="text-[11px] text-zinc-400 font-mono">Loading Redis ACL details...</div>
+                  ) : (
+                    permissionModal.rawGrants.length > 0 && (
+                      <div>
+                        <span className="text-zinc-400 block mb-1 font-medium">Current ACL Details:</span>
+                        <pre className="p-2 bg-[#101115] rounded border border-[#22242c] font-mono text-[10px] text-zinc-400 overflow-x-auto max-h-24">
+                          {permissionModal.rawGrants.join('\n')}
+                        </pre>
+                      </div>
+                    )
+                  )}
+                </div>
               ) : (
                 /* PostgreSQL Section */
                 <div className="space-y-3">

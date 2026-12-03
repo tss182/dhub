@@ -2,6 +2,11 @@ package mssql
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	sqldriver "database/sql/driver"
+	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -200,5 +205,154 @@ func TestCoerceMSSQLBindValue(t *testing.T) {
 
 	if plain, err := coerceMSSQLBindValue("nvarchar(255)", "0xdeadbeef"); err != nil || plain != "0xdeadbeef" {
 		t.Fatalf("nvarchar should not decode hex: (%#v, %v)", plain, err)
+	}
+}
+
+func TestSeparateMetadataAndTabPools(t *testing.T) {
+	drv, err := NewMSSQLDriver("sqlserver://sa:pass@localhost:1433?database=appdb")
+	if err != nil {
+		t.Fatalf("NewMSSQLDriver failed: %v", err)
+	}
+	defer drv.Close()
+
+	metaDefault, err := drv.dbFor("")
+	if err != nil {
+		t.Fatalf("dbFor default failed: %v", err)
+	}
+	tabDefault, err := drv.tabDBFor("")
+	if err != nil {
+		t.Fatalf("tabDBFor default failed: %v", err)
+	}
+	if metaDefault == tabDefault {
+		t.Fatalf("expected separate *sql.DB pools for metadata and tab sessions")
+	}
+	if got := metaDefault.Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("metadata pool MaxOpenConnections = %d, want 4", got)
+	}
+	if got := tabDefault.Stats().MaxOpenConnections; got != 0 {
+		t.Fatalf("tab pool MaxOpenConnections = %d, want 0 (unlimited)", got)
+	}
+
+	metaOther, err := drv.dbFor("analytics")
+	if err != nil {
+		t.Fatalf("dbFor analytics failed: %v", err)
+	}
+	tabOther, err := drv.tabDBFor("analytics")
+	if err != nil {
+		t.Fatalf("tabDBFor analytics failed: %v", err)
+	}
+	if metaOther == tabOther {
+		t.Fatalf("expected separate extra *sql.DB pools for metadata and tab sessions")
+	}
+	if got := metaOther.Stats().MaxOpenConnections; got != 4 {
+		t.Fatalf("extra metadata pool MaxOpenConnections = %d, want 4", got)
+	}
+	if got := tabOther.Stats().MaxOpenConnections; got != 0 {
+		t.Fatalf("extra tab pool MaxOpenConnections = %d, want 0", got)
+	}
+}
+
+func TestGenerateMSSQLDDL_IndexInclude(t *testing.T) {
+	ts := &driver.TableStructure{
+		Schema: "dbo",
+		Name:   "t",
+		Columns: []driver.ColumnMeta{
+			{Name: "a", DataType: "int", IsNullable: false},
+			{Name: "b", DataType: "nvarchar(100)", IsNullable: true},
+			{Name: "c", DataType: "int", IsNullable: false},
+		},
+		Indexes: []driver.IndexMeta{
+			{
+				Name:            "IX_t",
+				Columns:         []string{"a", "c"},
+				Descending:      []bool{false, true},
+				IncludedColumns: []string{"b"},
+				Filter:          "([a]>(0))",
+			},
+		},
+	}
+
+	ddl := generateMSSQLDDL("dbo", "t", ts)
+	want := "CREATE INDEX [IX_t] ON [dbo].[t] ([a], [c] DESC) INCLUDE ([b]) WHERE ([a]>(0));"
+	if !strings.Contains(ddl, want) {
+		t.Fatalf("expected DDL to contain %q, got:\n%s", want, ddl)
+	}
+}
+
+type fakeIdxConnector struct {
+	cols []string
+	rows [][]sqldriver.Value
+}
+
+func (c *fakeIdxConnector) Connect(context.Context) (sqldriver.Conn, error) {
+	return &fakeIdxConn{cols: c.cols, rows: c.rows}, nil
+}
+func (c *fakeIdxConnector) Driver() sqldriver.Driver { return nil }
+
+type fakeIdxConn struct {
+	cols []string
+	rows [][]sqldriver.Value
+}
+
+func (c *fakeIdxConn) Prepare(string) (sqldriver.Stmt, error) { return nil, nil }
+func (c *fakeIdxConn) Close() error                         { return nil }
+func (c *fakeIdxConn) Begin() (sqldriver.Tx, error)         { return nil, nil }
+func (c *fakeIdxConn) QueryContext(_ context.Context, _ string, _ []sqldriver.NamedValue) (sqldriver.Rows, error) {
+	return &fakeIdxRows{cols: c.cols, rows: c.rows}, nil
+}
+
+type fakeIdxRows struct {
+	cols []string
+	rows [][]sqldriver.Value
+	pos  int
+}
+
+func (r *fakeIdxRows) Columns() []string { return r.cols }
+func (r *fakeIdxRows) Close() error      { return nil }
+func (r *fakeIdxRows) Next(dest []sqldriver.Value) error {
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.pos])
+	r.pos++
+	return nil
+}
+
+func TestScanMSSQLIndexRows_IncludeAndOrder(t *testing.T) {
+	db := sql.OpenDB(&fakeIdxConnector{
+		cols: []string{"index_name", "column_name", "is_unique", "is_primary_key", "type_desc", "is_included_column", "is_descending_key", "filter_definition"},
+		rows: [][]sqldriver.Value{
+			{"IX_t", "a", false, false, "NONCLUSTERED", false, false, "([a]>(0))"},
+			{"IX_t", "c", false, false, "NONCLUSTERED", false, true, "([a]>(0))"},
+			{"IX_t", "b", false, false, "NONCLUSTERED", true, false, "([a]>(0))"},
+			{"IX_plain", "id", true, false, "NONCLUSTERED", false, false, ""},
+		},
+	})
+	defer db.Close()
+
+	rows, err := db.QueryContext(context.Background(), "SELECT 1")
+	if err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+	defer rows.Close()
+
+	got := scanMSSQLIndexRows(rows)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 indexes, got %d", len(got))
+	}
+	if !reflect.DeepEqual(got[0].Columns, []string{"a", "c"}) {
+		t.Fatalf("IX_t Columns = %v, want [a c]", got[0].Columns)
+	}
+	if !reflect.DeepEqual(got[0].IncludedColumns, []string{"b"}) {
+		t.Fatalf("IX_t IncludedColumns = %v, want [b]", got[0].IncludedColumns)
+	}
+	if !reflect.DeepEqual(got[0].Descending, []bool{false, true}) {
+		t.Fatalf("IX_t Descending = %v, want [false true]", got[0].Descending)
+	}
+	if got[0].Filter != "([a]>(0))" {
+		t.Fatalf("IX_t Filter = %q, want ([a]>(0))", got[0].Filter)
+	}
+	if got[1].Descending != nil {
+		t.Fatalf("IX_plain Descending = %v, want nil", got[1].Descending)
 	}
 }

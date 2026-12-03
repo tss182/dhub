@@ -37,11 +37,13 @@ type PostgresDriver struct {
 	defaultDB string
 
 	mu        sync.Mutex
-	pools     map[string]*sql.DB // extra pools keyed by database name
+	pools     map[string]*sql.DB // extra metadata pools keyed by database name
 	poolOrder []string           // LRU order of extra pool keys
+	tabPools  map[string]*sql.DB // dedicated pools for pinned tab sessions
 
 	execMu      sync.Mutex
 	activeExecs map[string]pgExecEntry
+	tabPIDs     map[string]pgExecEntry
 
 	tabSessOnce sync.Once
 	tabSess     *driver.TabSessionManager
@@ -49,7 +51,7 @@ type PostgresDriver struct {
 
 func (p *PostgresDriver) tabSessionMgr() *driver.TabSessionManager {
 	p.tabSessOnce.Do(func() {
-		p.tabSess = driver.NewTabSessionManager(p.dbFor)
+		p.tabSess = driver.NewTabSessionManager(p.tabPoolFor)
 		p.tabSess.SetCleanup(func(ctx context.Context, conn *sql.Conn) {
 			_, _ = conn.ExecContext(ctx, "DISCARD ALL")
 		})
@@ -62,8 +64,20 @@ func openPool(connStr string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
+	db.SetMaxOpenConns(6)
 	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	return db, nil
+}
+
+func openTabPool(connStr string) (*sql.DB, error) {
+	db, err := sql.Open("pgx", connStr)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(0)
+	db.SetMaxIdleConns(0)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
 	return db, nil
@@ -83,10 +97,26 @@ func NewPostgresDriver(connStr string) (*PostgresDriver, error) {
 		connStr:   connStr,
 		defaultDB: defaultDB,
 		pools:     make(map[string]*sql.DB),
+		tabPools:  make(map[string]*sql.DB),
+		tabPIDs:   make(map[string]pgExecEntry),
 	}, nil
 }
 
-// dbFor returns the pool for the requested database, creating it on first use.
+func (p *PostgresDriver) connStrFor(database string) (string, error) {
+	database = strings.TrimSpace(database)
+	if database == "" || database == "main" || database == p.defaultDB {
+		return p.connStr, nil
+	}
+	u, err := url.Parse(p.connStr)
+	if err != nil {
+		return "", fmt.Errorf("invalid connection string: %w", err)
+	}
+	u.Path = "/" + database
+	u.RawPath = ""
+	return u.String(), nil
+}
+
+// dbFor returns the metadata pool for the requested database, creating it on first use.
 // Empty names, "main" (UI placeholder) and the default database use the default pool.
 func (p *PostgresDriver) dbFor(database string) (*sql.DB, error) {
 	database = strings.TrimSpace(database)
@@ -109,14 +139,12 @@ func (p *PostgresDriver) dbFor(database string) (*sql.DB, error) {
 		return pool, nil
 	}
 
-	u, err := url.Parse(p.connStr)
+	connStr, err := p.connStrFor(database)
 	if err != nil {
-		return nil, fmt.Errorf("invalid connection string: %w", err)
+		return nil, err
 	}
-	u.Path = "/" + database
-	u.RawPath = ""
 
-	pool, err := openPool(u.String())
+	pool, err := openPool(connStr)
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +165,38 @@ func (p *PostgresDriver) dbFor(database string) (*sql.DB, error) {
 	}
 	p.pools[database] = pool
 	p.poolOrder = append(p.poolOrder, database)
+	return pool, nil
+}
+
+// tabPoolFor returns a dedicated pool for tab sessions targeting database,
+// separate from the metadata pool (p.db / p.pools) so pinned tab connections
+// never starve metadata or explorer queries.
+func (p *PostgresDriver) tabPoolFor(database string) (*sql.DB, error) {
+	database = strings.TrimSpace(database)
+	key := database
+	if key == "" || key == "main" {
+		key = p.defaultDB
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.tabPools == nil {
+		p.tabPools = make(map[string]*sql.DB)
+	}
+	if pool, ok := p.tabPools[key]; ok {
+		return pool, nil
+	}
+
+	connStr, err := p.connStrFor(key)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := openTabPool(connStr)
+	if err != nil {
+		return nil, err
+	}
+	p.tabPools[key] = pool
 	return pool, nil
 }
 
@@ -253,11 +313,23 @@ func (p *PostgresDriver) CloseDatabasePool(database string) {
 	if p.tabSess != nil {
 		p.tabSess.CloseSessionsForDatabase(database)
 	}
+	p.execMu.Lock()
+	for tabID, entry := range p.tabPIDs {
+		if strings.EqualFold(entry.db, database) {
+			delete(p.tabPIDs, tabID)
+		}
+	}
+	p.execMu.Unlock()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pool, ok := p.pools[database]; ok {
 		_ = pool.Close()
 		delete(p.pools, database)
+	}
+	if pool, ok := p.tabPools[database]; ok {
+		_ = pool.Close()
+		delete(p.tabPools, database)
 	}
 	for i := 0; i < len(p.poolOrder); i++ {
 		if p.poolOrder[i] == database {
@@ -271,10 +343,19 @@ func (p *PostgresDriver) Close() error {
 	if p.tabSess != nil {
 		p.tabSess.CloseAll()
 	}
+	p.execMu.Lock()
+	clear(p.tabPIDs)
+	clear(p.activeExecs)
+	p.execMu.Unlock()
+
 	p.mu.Lock()
 	for name, pool := range p.pools {
 		_ = pool.Close()
 		delete(p.pools, name)
+	}
+	for name, pool := range p.tabPools {
+		_ = pool.Close()
+		delete(p.tabPools, name)
 	}
 	p.mu.Unlock()
 
@@ -1013,20 +1094,40 @@ func (p *PostgresDriver) Execute(ctx context.Context, req driver.QueryRequest) (
 		}
 	}
 
-	if req.ExecutionID != "" {
-		var pid int
-		if pErr := conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); pErr == nil && pid > 0 {
+	if req.ExecutionID != "" || req.TabID != "" {
+		needPID := req.ExecutionID != ""
+		if !needPID && req.TabID != "" {
 			p.execMu.Lock()
-			if p.activeExecs == nil {
-				p.activeExecs = make(map[string]pgExecEntry)
-			}
-			p.activeExecs[req.ExecutionID] = pgExecEntry{pid: pid, db: req.Database}
+			tabEntry, hasTabPID := p.tabPIDs[req.TabID]
 			p.execMu.Unlock()
-			defer func() {
+			needPID = !hasTabPID || sessionReset || tabEntry.db != req.Database
+		}
+		if needPID {
+			var pid int
+			if pErr := conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); pErr == nil && pid > 0 {
+				entry := pgExecEntry{pid: pid, db: req.Database}
 				p.execMu.Lock()
-				delete(p.activeExecs, req.ExecutionID)
+				if req.TabID != "" {
+					if p.tabPIDs == nil {
+						p.tabPIDs = make(map[string]pgExecEntry)
+					}
+					p.tabPIDs[req.TabID] = entry
+				}
+				if req.ExecutionID != "" {
+					if p.activeExecs == nil {
+						p.activeExecs = make(map[string]pgExecEntry)
+					}
+					p.activeExecs[req.ExecutionID] = entry
+				}
 				p.execMu.Unlock()
-			}()
+				if req.ExecutionID != "" {
+					defer func() {
+						p.execMu.Lock()
+						delete(p.activeExecs, req.ExecutionID)
+						p.execMu.Unlock()
+					}()
+				}
+			}
 		}
 	}
 
@@ -1041,6 +1142,20 @@ func (p *PostgresDriver) Execute(ctx context.Context, req driver.QueryRequest) (
 }
 
 func (p *PostgresDriver) BeginTxForTab(ctx context.Context, tabID, database string) (*sql.Tx, error) {
+	conn, release, _, err := p.tabSessionMgr().Acquire(ctx, tabID, database)
+	if err != nil {
+		return nil, err
+	}
+	var pid int
+	if pErr := conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); pErr == nil && pid > 0 {
+		p.execMu.Lock()
+		if p.tabPIDs == nil {
+			p.tabPIDs = make(map[string]pgExecEntry)
+		}
+		p.tabPIDs[tabID] = pgExecEntry{pid: pid, db: database}
+		p.execMu.Unlock()
+	}
+	release()
 	return p.tabSessionMgr().BeginTxForTab(ctx, tabID, database)
 }
 
@@ -1048,12 +1163,46 @@ func (p *PostgresDriver) TxEnded(tabID string) {
 	p.tabSessionMgr().TxEnded(tabID)
 }
 
+// TabTxStatus returns the PostgreSQL wire transaction status for the tab's pinned connection:
+// 'I' (idle), 'T' (in transaction), or 'E' (failed/aborted transaction).
+func (p *PostgresDriver) TabTxStatus(tabID string) (byte, error) {
+	var st byte
+	err := p.tabSessionMgr().WithRawConn(tabID, func(dc any) error {
+		c, ok := dc.(*stdlib.Conn)
+		if !ok {
+			return fmt.Errorf("unexpected driver conn %T", dc)
+		}
+		st = c.Conn().PgConn().TxStatus()
+		return nil
+	})
+	return st, err
+}
+
 func (p *PostgresDriver) CloseSession(tabID string) {
 	p.tabSessionMgr().CloseSession(tabID)
+	p.execMu.Lock()
+	delete(p.tabPIDs, tabID)
+	p.execMu.Unlock()
 }
 
 func (p *PostgresDriver) TrackExecution(executionID, tabID string) func() {
-	return func() {}
+	p.execMu.Lock()
+	entry, ok := p.tabPIDs[tabID]
+	if ok && executionID != "" {
+		if p.activeExecs == nil {
+			p.activeExecs = make(map[string]pgExecEntry)
+		}
+		p.activeExecs[executionID] = entry
+	}
+	p.execMu.Unlock()
+	return func() {
+		if executionID == "" {
+			return
+		}
+		p.execMu.Lock()
+		delete(p.activeExecs, executionID)
+		p.execMu.Unlock()
+	}
 }
 
 func (p *PostgresDriver) CancelExecution(executionID string) (bool, error) {
@@ -1063,14 +1212,19 @@ func (p *PostgresDriver) CancelExecution(executionID string) (bool, error) {
 	if !ok || entry.pid <= 0 {
 		return false, nil
 	}
-	db, err := p.dbFor(entry.db)
+	connStr, err := p.connStrFor(entry.db)
 	if err != nil {
 		return false, err
 	}
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	conn, err := pgx.Connect(cctx, connStr)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close(context.Background())
 	var cancelled bool
-	if err := db.QueryRowContext(cctx, `SELECT pg_cancel_backend($1)`, entry.pid).Scan(&cancelled); err != nil {
+	if err := conn.QueryRow(cctx, `SELECT pg_cancel_backend($1)`, entry.pid).Scan(&cancelled); err != nil {
 		return false, err
 	}
 	return cancelled, nil

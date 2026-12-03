@@ -97,7 +97,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     } else if (conn.driver === 'redis') {
       starter = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. SCAN 0 MATCH user:* COUNT 100, GET key, HGETALL key)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nSCAN 0 MATCH * COUNT 100\n`;
     } else if (conn.driver === 'mongodb') {
-      starter = `-- MongoDB Query Console for ${targetDb}\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nshow collections;\n`;
+      starter = `// MongoDB Query Console for ${targetDb}\n// ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nshow collections;\n`;
     }
 
     createConsole(conn.id, targetDb, targetSchema, title, starter);

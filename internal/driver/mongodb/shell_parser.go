@@ -93,8 +93,15 @@ func splitMongoShellStatements(script string) []string {
 			continue
 		}
 
-		// Line comment
+		// Line comment (// or legacy SQL-style -- at line start followed by whitespace/EOL)
 		if ch == '/' && i+1 < n && script[i+1] == '/' {
+			for i < n && script[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && script[i+1] == '-' && isLineStartWhitespace(script, i) &&
+			(i+2 == n || script[i+2] == ' ' || script[i+2] == '\t' || script[i+2] == '\r' || script[i+2] == '\n') {
 			for i < n && script[i] != '\n' {
 				i++
 			}
@@ -178,6 +185,19 @@ func nextNonSpaceStartsWithDot(s string, idx int) bool {
 		return ch == '.'
 	}
 	return false
+}
+
+func isLineStartWhitespace(s string, idx int) bool {
+	for j := idx - 1; j >= 0; j-- {
+		ch := s[j]
+		if ch == '\n' {
+			return true
+		}
+		if ch != ' ' && ch != '\t' && ch != '\r' {
+			return false
+		}
+	}
+	return true
 }
 
 func isCommentOnly(s string) bool {

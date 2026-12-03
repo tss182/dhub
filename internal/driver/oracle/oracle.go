@@ -17,18 +17,23 @@ import (
 )
 
 type oracleExecEntry struct {
-	sid    int
-	serial int
+	tabID     string
+	sid       int
+	serial    int
+	cancel    context.CancelFunc
+	cancelled bool
+	done      chan struct{}
 }
 
 type OracleDriver struct {
 	db        *sql.DB
+	tabDB     *sql.DB
 	connStr   string
 	defaultDB string
 	readOnly  bool
 
 	execMu      sync.Mutex
-	activeExecs map[string]oracleExecEntry
+	activeExecs map[string]*oracleExecEntry
 
 	tabSessOnce sync.Once
 	tabSess     *driver.TabSessionManager
@@ -41,6 +46,9 @@ type OracleDriver struct {
 func (o *OracleDriver) tabSessionMgr() *driver.TabSessionManager {
 	o.tabSessOnce.Do(func() {
 		o.tabSess = driver.NewTabSessionManager(func(string) (*sql.DB, error) {
+			if o.tabDB != nil {
+				return o.tabDB, nil
+			}
 			return o.db, nil
 		})
 		o.tabSess.SetCleanup(func(ctx context.Context, conn *sql.Conn) {
@@ -59,10 +67,20 @@ func NewOracleDriverWithOptions(connStr, defaultDB string, readOnly bool) (*Orac
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(1)
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(4)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(30 * time.Minute)
+
+	tabDB, err := sql.Open("oracle", connStr)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	tabDB.SetMaxOpenConns(32)
+	tabDB.SetMaxIdleConns(4)
+	tabDB.SetConnMaxIdleTime(2 * time.Minute)
+	tabDB.SetConnMaxLifetime(30 * time.Minute)
 
 	if strings.TrimSpace(defaultDB) == "" {
 		defaultDB = "ORCL"
@@ -70,6 +88,7 @@ func NewOracleDriverWithOptions(connStr, defaultDB string, readOnly bool) (*Orac
 
 	return &OracleDriver{
 		db:        db,
+		tabDB:     tabDB,
 		connStr:   connStr,
 		defaultDB: strings.TrimSpace(defaultDB),
 		readOnly:  readOnly,
@@ -84,10 +103,18 @@ func (o *OracleDriver) Close() error {
 	if o.tabSess != nil {
 		o.tabSess.CloseAll()
 	}
-	if o.db != nil {
-		return o.db.Close()
+	var firstErr error
+	if o.tabDB != nil {
+		if err := o.tabDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if o.db != nil {
+		if err := o.db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func quoteIdent(s string) string {
@@ -813,25 +840,20 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 		defer restoreSchema()
 	}
 
+	execCtx, execCancel := context.WithCancel(ctx)
+	defer execCancel()
+
 	if req.ExecutionID != "" {
 		var sid, serial int
-		if sErr := conn.QueryRowContext(ctx, `SELECT SID, SERIAL# FROM V$SESSION WHERE AUDSID = USERENV('SESSIONID') AND ROWNUM = 1`).Scan(&sid, &serial); sErr == nil && sid > 0 {
-			o.execMu.Lock()
-			if o.activeExecs == nil {
-				o.activeExecs = make(map[string]oracleExecEntry)
-			}
-			o.activeExecs[req.ExecutionID] = oracleExecEntry{sid: sid, serial: serial}
-			o.execMu.Unlock()
-			defer func() {
-				o.execMu.Lock()
-				delete(o.activeExecs, req.ExecutionID)
-				o.execMu.Unlock()
-			}()
-		}
+		// SYS_CONTEXT('USERENV', 'SID') is unique per session (including SYSDBA where AUDSID=0).
+		// V$SESSION lookup is best-effort for optional 18c+ ALTER SYSTEM CANCEL SQL fallback.
+		_ = conn.QueryRowContext(execCtx, `SELECT s.SID, s.SERIAL# FROM V$SESSION s WHERE s.SID = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID')) AND ROWNUM = 1`).Scan(&sid, &serial)
+		untrack := o.registerExecution(req.ExecutionID, req.TabID, sid, serial, execCancel)
+		defer untrack()
 	}
 
 	if o.readOnly {
-		if _, roErr := conn.ExecContext(ctx, "SET TRANSACTION READ ONLY"); roErr != nil {
+		if _, roErr := conn.ExecContext(execCtx, "SET TRANSACTION READ ONLY"); roErr != nil {
 			return nil, fmt.Errorf("failed to enforce read-only transaction: %w", roErr)
 		}
 		defer func() {
@@ -847,45 +869,107 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 	} else if (strings.HasPrefix(trimmedUpper, "EXPLAIN ") || strings.HasPrefix(trimmedUpper, "EXPLAIN\t") || strings.HasPrefix(trimmedUpper, "EXPLAIN\n")) && !strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN") {
 		explainInner = strings.TrimRight(strings.TrimSpace(cleanExplain[len("EXPLAIN"):]), ";")
 	}
-	execer := o.execerForConn(ctx, conn)
+	execer := o.execerForConn(execCtx, conn)
 	if explainInner != "" {
-		if _, eErr := conn.ExecContext(ctx, "EXPLAIN PLAN FOR "+explainInner); eErr != nil {
+		if _, eErr := conn.ExecContext(execCtx, "EXPLAIN PLAN FOR "+explainInner); eErr != nil {
 			return nil, fmt.Errorf("EXPLAIN PLAN failed: %w", eErr)
 		}
 		explainReq := req
 		explainReq.SQL = "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())"
 		explainReq.Offset = 0
-		res, err := driver.ExecuteStatementsWithDialect(ctx, execer, explainReq, "oracle")
+		res, err := driver.ExecuteStatementsWithDialect(execCtx, execer, explainReq, "oracle")
 		if res != nil && sessionReset {
 			res.SessionReset = true
 		}
 		return res, err
 	}
 
-	res, err := driver.ExecuteStatementsWithDialect(ctx, execer, req, "oracle")
+	res, err := driver.ExecuteStatementsWithDialect(execCtx, execer, req, "oracle")
 	if res != nil && sessionReset {
 		res.SessionReset = true
 	}
 	return res, err
 }
 
+func (o *OracleDriver) registerExecution(executionID, tabID string, sid, serial int, cancel context.CancelFunc) func() {
+	if executionID == "" {
+		return func() {}
+	}
+	done := make(chan struct{})
+	entry := &oracleExecEntry{
+		tabID:  tabID,
+		sid:    sid,
+		serial: serial,
+		cancel: cancel,
+		done:   done,
+	}
+	o.execMu.Lock()
+	if o.activeExecs == nil {
+		o.activeExecs = make(map[string]*oracleExecEntry)
+	}
+	o.activeExecs[executionID] = entry
+	o.execMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			o.execMu.Lock()
+			if cur, ok := o.activeExecs[executionID]; ok && cur == entry {
+				delete(o.activeExecs, executionID)
+			}
+			o.execMu.Unlock()
+			close(done)
+		})
+	}
+}
+
 func (o *OracleDriver) TrackExecution(executionID, tabID string) func() {
-	return func() {}
+	return o.registerExecution(executionID, tabID, 0, 0, nil)
 }
 
 func (o *OracleDriver) CancelExecution(executionID string) (bool, error) {
 	o.execMu.Lock()
 	entry, ok := o.activeExecs[executionID]
-	o.execMu.Unlock()
-	if !ok || entry.sid <= 0 {
+	if !ok {
+		o.execMu.Unlock()
 		return false, nil
 	}
-	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := o.db.ExecContext(cctx, fmt.Sprintf(`ALTER SYSTEM CANCEL SQL '%d, %d'`, entry.sid, entry.serial)); err != nil {
-		return false, err
+	alreadyCancelled := entry.cancelled
+	entry.cancelled = true
+	cancelFn := entry.cancel
+	sid, serial := entry.sid, entry.serial
+	done := entry.done
+	o.execMu.Unlock()
+
+	if cancelFn != nil {
+		if !alreadyCancelled {
+			cancelFn()
+			// Optional fallback for Oracle 18c+ if TNS BreakConnection has not unwound within 2s.
+			if sid > 0 && serial > 0 && o.db != nil && done != nil {
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					if o.oracleMajorVersion(cctx) >= 18 {
+						_, _ = o.db.ExecContext(cctx, fmt.Sprintf(`ALTER SYSTEM CANCEL SQL '%d, %d'`, sid, serial))
+					}
+					cancel()
+				}
+			}
+		}
+		return true, nil
 	}
-	return true, nil
+
+	if sid > 0 && serial > 0 && o.db != nil {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if o.oracleMajorVersion(cctx) >= 18 {
+			if _, err := o.db.ExecContext(cctx, fmt.Sprintf(`ALTER SYSTEM CANCEL SQL '%d, %d'`, sid, serial)); err == nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func (o *OracleDriver) BeginTxForTab(ctx context.Context, tabID, database string) (*sql.Tx, error) {

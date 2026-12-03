@@ -189,13 +189,28 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 				untrack = canceller.TrackExecution(req.ExecutionID, req.TabID)
 			}
 		}
-		if drvDialect == "postgres" && req.Schema != "" && req.Schema != "main" {
-			safeSchema := `"` + strings.ReplaceAll(req.Schema, `"`, `""`) + `"`
-			if _, sErr := activeTxSession.Tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL search_path TO %s, public`, safeSchema)); sErr != nil {
-				return nil, fmt.Errorf("failed to set search_path to %q: %w", req.Schema, sErr)
+		if activeTxSession.Tx != nil {
+			if drvDialect == "postgres" && req.Schema != "" && req.Schema != "main" {
+				safeSchema := `"` + strings.ReplaceAll(req.Schema, `"`, `""`) + `"`
+				if _, sErr := activeTxSession.Tx.ExecContext(ctx, fmt.Sprintf(`SET LOCAL search_path TO %s, public`, safeSchema)); sErr != nil {
+					if untrack != nil {
+						untrack()
+					}
+					return nil, fmt.Errorf("failed to set search_path to %q: %w", req.Schema, sErr)
+				}
 			}
+			res, execErr = driver.ExecuteStatementsWithDialect(ctx, activeTxSession.Tx, req, drvDialect)
+		} else {
+			var dErr error
+			drv, dErr = q.sessions.GetOrConnect(ctx, req.ConnectionID)
+			if dErr != nil {
+				if untrack != nil {
+					untrack()
+				}
+				return nil, dErr
+			}
+			res, execErr = drv.Execute(ctx, req)
 		}
-		res, execErr = driver.ExecuteStatementsWithDialect(ctx, activeTxSession.Tx, req, drvDialect)
 		if untrack != nil {
 			untrack()
 		}
@@ -210,6 +225,69 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 				activeTxSession.TabDriver.TxEnded(req.TabID)
 			}
 			execErr = fmt.Errorf("connection lost: server rolled back the active transaction: %w", execErr)
+		} else if drvDialect == "postgres" {
+			handledByPGStatus := false
+			if activeTxSession.TabDriver != nil && req.TabID != "" {
+				if sp, ok := activeTxSession.TabDriver.(tabTxStatusProvider); ok {
+					if st, sErr := sp.TabTxStatus(req.TabID); sErr == nil {
+						handledByPGStatus = true
+						switch st {
+						case 'I':
+							q.mu.Lock()
+							if cur, ok := q.activeTx[req.TabID]; ok && cur == activeTxSession {
+								delete(q.activeTx, req.TabID)
+							}
+							q.mu.Unlock()
+							if res != nil {
+								res.TxClosed = true
+							}
+							if activeTxSession.Tx != nil {
+								_ = activeTxSession.Tx.Rollback()
+							}
+							activeTxSession.TabDriver.TxEnded(req.TabID)
+						case 'E':
+							q.mu.Lock()
+							activeTxSession.IsAborted = true
+							q.mu.Unlock()
+						case 'T':
+							q.mu.Lock()
+							activeTxSession.IsAborted = false
+							if execErr == nil && (res == nil || res.Error == "") {
+								activeTxSession.Count++
+							}
+							q.mu.Unlock()
+						}
+					}
+				}
+			}
+			if !handledByPGStatus {
+				txClosed, aborted := evaluatePostgresTxStatements(res, req.SQL, execErr, activeTxSession.IsAborted)
+				q.mu.Lock()
+				if txClosed {
+					if cur, ok := q.activeTx[req.TabID]; ok && cur == activeTxSession {
+						delete(q.activeTx, req.TabID)
+					}
+					if res != nil {
+						res.TxClosed = true
+					}
+				} else if aborted {
+					activeTxSession.IsAborted = true
+				} else {
+					activeTxSession.IsAborted = false
+					if execErr == nil && (res == nil || res.Error == "") {
+						activeTxSession.Count++
+					}
+				}
+				q.mu.Unlock()
+				if txClosed {
+					if activeTxSession.Tx != nil {
+						_ = activeTxSession.Tx.Rollback()
+					}
+					if activeTxSession.TabDriver != nil {
+						activeTxSession.TabDriver.TxEnded(req.TabID)
+					}
+				}
+			}
 		} else {
 			implicitCommitted := false
 			if isMySQLFamily && res != nil {
@@ -224,21 +302,35 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 						implicitCommitted = true
 					}
 				}
+			} else if drvDialect == "sqlite" && res != nil {
+				for _, r := range res.Results {
+					if r.Error == "" {
+						kind := classifyPostgresTxStatement(r.SQL)
+						if kind == pgTxCommit || kind == pgTxRollback {
+							implicitCommitted = true
+						}
+					}
+				}
 			}
 			q.mu.Lock()
 			if implicitCommitted {
 				if cur, ok := q.activeTx[req.TabID]; ok && cur == activeTxSession {
 					delete(q.activeTx, req.TabID)
 				}
-				res.TxClosed = true
+				if res != nil {
+					res.TxClosed = true
+				}
 			} else if execErr == nil && (res == nil || res.Error == "") {
 				activeTxSession.Count++
-			} else if drvDialect == "postgres" {
-				activeTxSession.IsAborted = true
 			}
 			q.mu.Unlock()
-			if implicitCommitted && activeTxSession.TabDriver != nil {
-				activeTxSession.TabDriver.TxEnded(req.TabID)
+			if implicitCommitted {
+				if activeTxSession.Tx != nil {
+					_ = activeTxSession.Tx.Rollback()
+				}
+				if activeTxSession.TabDriver != nil {
+					activeTxSession.TabDriver.TxEnded(req.TabID)
+				}
 			}
 		}
 	} else {
@@ -264,6 +356,9 @@ func (q *QueryService) ExecuteQuery(req driver.QueryRequest) (*driver.QueryResul
 			}
 		}
 		res, execErr = drv.Execute(ctx, req)
+		if drvDialect == "postgres" && req.TabID != "" {
+			q.syncPostgresManualTxOpenedBySQL(req, drv, res, execErr)
+		}
 	}
 
 	elapsed := time.Since(start).Milliseconds()
@@ -412,7 +507,12 @@ func (q *QueryService) CommitTransaction(tabID string) error {
 	delete(q.activeTx, tabID)
 	q.mu.Unlock()
 
-	err := session.Tx.Commit()
+	var err error
+	if session.Tx != nil {
+		err = session.Tx.Commit()
+	} else {
+		err = q.execSessionSQL(session, "COMMIT")
+	}
 	if session.TabDriver != nil {
 		session.TabDriver.TxEnded(tabID)
 	}
@@ -432,7 +532,12 @@ func (q *QueryService) RollbackTransaction(tabID string) error {
 	delete(q.activeTx, tabID)
 	q.mu.Unlock()
 
-	err := session.Tx.Rollback()
+	var err error
+	if session.Tx != nil {
+		err = session.Tx.Rollback()
+	} else {
+		err = q.execSessionSQL(session, "ROLLBACK")
+	}
 	if session.TabDriver != nil {
 		session.TabDriver.TxEnded(tabID)
 	}
@@ -473,8 +578,14 @@ func (q *QueryService) Savepoint(tabID, name string) error {
 	default:
 		savepointSQL = fmt.Sprintf(`SAVEPOINT "%s"`, strings.ReplaceAll(name, `"`, `""`))
 	}
-	if _, err := session.Tx.Exec(savepointSQL); err != nil {
-		return fmt.Errorf("savepoint failed: %w", err)
+	if session.Tx != nil {
+		if _, err := session.Tx.Exec(savepointSQL); err != nil {
+			return fmt.Errorf("savepoint failed: %w", err)
+		}
+	} else {
+		if err := q.execSessionSQL(session, savepointSQL); err != nil {
+			return fmt.Errorf("savepoint failed: %w", err)
+		}
 	}
 	return nil
 }
@@ -506,8 +617,14 @@ func (q *QueryService) RollbackToSavepoint(tabID, name string) error {
 	default:
 		rollbackSQL = fmt.Sprintf(`ROLLBACK TO SAVEPOINT "%s"`, strings.ReplaceAll(name, `"`, `""`))
 	}
-	if _, err := session.Tx.Exec(rollbackSQL); err != nil {
-		return fmt.Errorf("rollback to savepoint failed: %w", err)
+	if session.Tx != nil {
+		if _, err := session.Tx.Exec(rollbackSQL); err != nil {
+			return fmt.Errorf("rollback to savepoint failed: %w", err)
+		}
+	} else {
+		if err := q.execSessionSQL(session, rollbackSQL); err != nil {
+			return fmt.Errorf("rollback to savepoint failed: %w", err)
+		}
 	}
 	q.mu.Lock()
 	if cur, exists := q.activeTx[tabID]; exists && cur == session {
@@ -581,7 +698,11 @@ func (q *QueryService) CleanupConnectionTransactions(connectionID string) {
 	q.mu.Unlock()
 
 	for _, session := range toRollback {
-		_ = session.Tx.Rollback()
+		if session.Tx != nil {
+			_ = session.Tx.Rollback()
+		} else {
+			_ = q.execSessionSQL(session, "ROLLBACK")
+		}
 		if session.TabDriver != nil {
 			session.TabDriver.TxEnded(session.TabID)
 		}
@@ -705,4 +826,211 @@ func (q *QueryService) emitStatus(execID, state, message string) {
 			Timestamp:   time.Now().UnixMilli(),
 		})
 	}
+}
+
+type tabTxStatusProvider interface {
+	TabTxStatus(tabID string) (byte, error)
+}
+
+type pgTxStmtKind int
+
+const (
+	pgTxOther pgTxStmtKind = iota
+	pgTxBegin
+	pgTxCommit
+	pgTxRollback
+	pgTxRollbackToSavepoint
+)
+
+func classifyPostgresTxStatement(stmt string) pgTxStmtKind {
+	clean := strings.TrimSpace(driver.StripLeadingComments(stmt))
+	clean = strings.TrimRight(clean, "; \t\r\n")
+	words := strings.Fields(strings.ToUpper(clean))
+	if len(words) == 0 {
+		return pgTxOther
+	}
+	w0 := words[0]
+	w1, w2 := "", ""
+	if len(words) > 1 {
+		w1 = words[1]
+	}
+	if len(words) > 2 {
+		w2 = words[2]
+	}
+	hasChain := len(words) >= 3 && words[len(words)-2] == "AND" && words[len(words)-1] == "CHAIN"
+
+	switch w0 {
+	case "BEGIN":
+		return pgTxBegin
+	case "START":
+		if w1 == "TRANSACTION" {
+			return pgTxBegin
+		}
+	case "COMMIT":
+		if hasChain {
+			return pgTxBegin
+		}
+		return pgTxCommit
+	case "END":
+		if len(words) == 1 || w1 == "WORK" || w1 == "TRANSACTION" || w1 == "AND" {
+			if hasChain {
+				return pgTxBegin
+			}
+			return pgTxCommit
+		}
+	case "ABORT":
+		if hasChain {
+			return pgTxBegin
+		}
+		return pgTxRollback
+	case "ROLLBACK":
+		if w1 == "TO" || ((w1 == "WORK" || w1 == "TRANSACTION") && w2 == "TO") {
+			return pgTxRollbackToSavepoint
+		}
+		if hasChain {
+			return pgTxBegin
+		}
+		return pgTxRollback
+	}
+	return pgTxOther
+}
+
+func evaluatePostgresTxStatements(res *driver.QueryResult, rawSQL string, execErr error, wasAborted bool) (txClosed, aborted bool) {
+	aborted = wasAborted
+	if res != nil && len(res.Results) > 0 {
+		for _, r := range res.Results {
+			kind := classifyPostgresTxStatement(r.SQL)
+			if r.Error != "" {
+				if kind == pgTxCommit || kind == pgTxRollback {
+					txClosed = true
+					aborted = false
+				} else {
+					aborted = true
+				}
+				continue
+			}
+			switch kind {
+			case pgTxCommit, pgTxRollback:
+				txClosed = true
+				aborted = false
+			case pgTxBegin:
+				txClosed = false
+			case pgTxRollbackToSavepoint:
+				aborted = false
+			}
+		}
+	} else {
+		for _, stmt := range driver.SplitStatementsForDialect(rawSQL, "postgres") {
+			kind := classifyPostgresTxStatement(stmt)
+			switch kind {
+			case pgTxCommit, pgTxRollback:
+				txClosed = true
+				aborted = false
+			case pgTxBegin:
+				txClosed = false
+			case pgTxRollbackToSavepoint:
+				aborted = false
+			}
+		}
+		if execErr != nil || (res != nil && res.Error != "") {
+			if !txClosed {
+				aborted = true
+			}
+		}
+	}
+	if execErr != nil && !txClosed {
+		aborted = true
+	}
+	return txClosed, aborted
+}
+
+func hasUnclosedPostgresBegin(res *driver.QueryResult, rawSQL string, execErr error) bool {
+	inTx := false
+	if res != nil && len(res.Results) > 0 {
+		for _, r := range res.Results {
+			if r.Error != "" {
+				continue
+			}
+			switch classifyPostgresTxStatement(r.SQL) {
+			case pgTxBegin:
+				inTx = true
+			case pgTxCommit, pgTxRollback:
+				inTx = false
+			}
+		}
+		return inTx
+	}
+	if execErr != nil || (res != nil && res.Error != "") {
+		return false
+	}
+	for _, stmt := range driver.SplitStatementsForDialect(rawSQL, "postgres") {
+		switch classifyPostgresTxStatement(stmt) {
+		case pgTxBegin:
+			inTx = true
+		case pgTxCommit, pgTxRollback:
+			inTx = false
+		}
+	}
+	return inTx
+}
+
+func (q *QueryService) syncPostgresManualTxOpenedBySQL(req driver.QueryRequest, drv driver.DatabaseDriver, res *driver.QueryResult, execErr error) {
+	tabDrv, _ := drv.(driver.TabSessionDriver)
+	if sp, ok := drv.(tabTxStatusProvider); ok {
+		if st, sErr := sp.TabTxStatus(req.TabID); sErr == nil {
+			if st == 'T' || st == 'E' {
+				q.mu.Lock()
+				if _, exists := q.activeTx[req.TabID]; !exists {
+					q.activeTx[req.TabID] = &TxSession{
+						TabID:        req.TabID,
+						ConnectionID: req.ConnectionID,
+						Database:     req.Database,
+						Driver:       "postgres",
+						TabDriver:    tabDrv,
+						StartedAt:    time.Now(),
+						Count:        1,
+						IsAborted:    st == 'E',
+					}
+				}
+				q.mu.Unlock()
+			}
+			return
+		}
+	}
+	if hasUnclosedPostgresBegin(res, req.SQL, execErr) {
+		q.mu.Lock()
+		if _, exists := q.activeTx[req.TabID]; !exists {
+			q.activeTx[req.TabID] = &TxSession{
+				TabID:        req.TabID,
+				ConnectionID: req.ConnectionID,
+				Database:     req.Database,
+				Driver:       "postgres",
+				TabDriver:    tabDrv,
+				StartedAt:    time.Now(),
+				Count:        1,
+			}
+		}
+		q.mu.Unlock()
+	}
+}
+
+func (q *QueryService) execSessionSQL(session *TxSession, sqlText string) error {
+	drv, err := q.sessions.GetOrConnect(context.Background(), session.ConnectionID)
+	if err != nil {
+		return err
+	}
+	res, err := drv.Execute(context.Background(), driver.QueryRequest{
+		ConnectionID: session.ConnectionID,
+		TabID:        session.TabID,
+		Database:     session.Database,
+		SQL:          sqlText,
+		SkipHistory:  true,
+	})
+	if err != nil {
+		return err
+	}
+	if res != nil && res.Error != "" {
+		return fmt.Errorf("%s", res.Error)
+	}
+	return nil
 }

@@ -123,7 +123,11 @@ func (m *MongoDBDriver) executePseudoSQL(ctx context.Context, dbName string, req
 
 	filter := bson.M{}
 	if whereClause != "" {
-		filter = parseWhereClause(whereClause)
+		var err error
+		filter, err = parseWhereClause(whereClause)
+		if err != nil {
+			return nil, fmt.Errorf("invalid WHERE clause: %w", err)
+		}
 	}
 
 	coll := m.client.Database(dbName).Collection(collName)
@@ -417,62 +421,76 @@ func (p *whereParser) next() whereToken {
 	return tok
 }
 
-func parseWhereClause(where string) bson.M {
-	where = strings.TrimSpace(where)
-	if where == "" {
-		return bson.M{}
-	}
-	if strings.HasPrefix(where, "{") && strings.HasSuffix(where, "}") {
-		if doc, err := unmarshalExtJSONDoc(where); err == nil {
-			m := bson.M{}
-			for _, elem := range doc {
-				m[elem.Key] = elem.Value
-			}
-			return m
-		}
-	}
-	p := &whereParser{tokens: tokenizeWhere(where)}
-	res := p.parseOr()
-	if res == nil {
-		return bson.M{}
-	}
-	return res
+func isWhereValueToken(k whereTokenKind) bool {
+	return k == wtString || k == wtNumber || k == wtIdent || k == wtNull
 }
 
-func (p *whereParser) parseOr() bson.M {
-	left := p.parseAnd()
-	if left == nil {
-		return nil
+func parseWhereClause(where string) (bson.M, error) {
+	where = strings.TrimSpace(where)
+	if where == "" {
+		return bson.M{}, nil
+	}
+	if strings.HasPrefix(where, "{") {
+		doc, err := unmarshalExtJSONDoc(where)
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON/EJSON WHERE filter: %w", err)
+		}
+		m := bson.M{}
+		for _, elem := range doc {
+			m[elem.Key] = elem.Value
+		}
+		return m, nil
+	}
+	p := &whereParser{tokens: tokenizeWhere(where)}
+	res, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("invalid WHERE clause %q", where)
+	}
+	if tok := p.peek(); tok.kind != wtEOF {
+		return nil, fmt.Errorf("unexpected token %q in WHERE clause", tok.val)
+	}
+	return res, nil
+}
+
+func (p *whereParser) parseOr() (bson.M, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
 	}
 	orBranches := []bson.M{left}
 	for p.peek().kind == wtOr {
 		p.next()
-		right := p.parseAnd()
-		if right != nil {
-			orBranches = append(orBranches, right)
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
 		}
+		orBranches = append(orBranches, right)
 	}
 	if len(orBranches) == 1 {
-		return orBranches[0]
+		return orBranches[0], nil
 	}
-	return bson.M{"$or": orBranches}
+	return bson.M{"$or": orBranches}, nil
 }
 
-func (p *whereParser) parseAnd() bson.M {
-	left := p.parsePrimary()
-	if left == nil {
-		return nil
+func (p *whereParser) parseAnd() (bson.M, error) {
+	left, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
 	}
 	andBranches := []bson.M{left}
 	for p.peek().kind == wtAnd {
 		p.next()
-		right := p.parsePrimary()
-		if right != nil {
-			andBranches = append(andBranches, right)
+		right, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
 		}
+		andBranches = append(andBranches, right)
 	}
 	if len(andBranches) == 1 {
-		return andBranches[0]
+		return andBranches[0], nil
 	}
 	// Merge non-conflicting equality/operator keys when possible for readability
 	merged := bson.M{}
@@ -494,23 +512,27 @@ func (p *whereParser) parseAnd() bson.M {
 		}
 	}
 	if canMerge {
-		return merged
+		return merged, nil
 	}
-	return bson.M{"$and": andBranches}
+	return bson.M{"$and": andBranches}, nil
 }
 
-func (p *whereParser) parsePrimary() bson.M {
+func (p *whereParser) parsePrimary() (bson.M, error) {
 	tok := p.peek()
 	if tok.kind == wtLParen {
 		p.next()
-		inner := p.parseOr()
-		if p.peek().kind == wtRParen {
-			p.next()
+		inner, err := p.parseOr()
+		if err != nil {
+			return nil, err
 		}
-		return inner
+		if p.peek().kind != wtRParen {
+			return nil, fmt.Errorf("unclosed '(' in WHERE clause")
+		}
+		p.next()
+		return inner, nil
 	}
-	if tok.kind == wtEOF || tok.kind == wtRParen {
-		return nil
+	if tok.kind != wtIdent {
+		return nil, fmt.Errorf("expected field name in WHERE clause, got %q", tok.val)
 	}
 
 	fieldTok := p.next()
@@ -525,13 +547,14 @@ func (p *whereParser) parsePrimary() bson.M {
 			isNot = true
 			p.next()
 		}
-		if p.peek().kind == wtNull {
-			p.next()
+		if p.peek().kind != wtNull {
+			return nil, fmt.Errorf("expected NULL after IS in WHERE clause for field %q", field)
 		}
+		p.next()
 		if isNot {
-			return bson.M{field: bson.M{"$ne": nil}}
+			return bson.M{field: bson.M{"$ne": nil}}, nil
 		}
-		return bson.M{field: nil}
+		return bson.M{field: nil}, nil
 	}
 
 	// [NOT] IN (...) / [NOT] LIKE ... / [NOT] BETWEEN a AND b
@@ -544,73 +567,96 @@ func (p *whereParser) parsePrimary() bson.M {
 	switch p.peek().kind {
 	case wtIn:
 		p.next()
+		if p.peek().kind != wtLParen {
+			return nil, fmt.Errorf("expected '(' after IN for field %q", field)
+		}
+		p.next()
 		var vals []any
-		if p.peek().kind == wtLParen {
-			p.next()
-			for p.peek().kind != wtRParen && p.peek().kind != wtEOF {
-				if p.peek().kind == wtComma {
-					p.next()
-					continue
-				}
-				valTok := p.next()
-				vals = append(vals, tokenToWhereScalar(valTok, isID))
-			}
-			if p.peek().kind == wtRParen {
+		for p.peek().kind != wtRParen && p.peek().kind != wtEOF {
+			if p.peek().kind == wtComma {
 				p.next()
+				continue
 			}
+			valTok := p.next()
+			if !isWhereValueToken(valTok.kind) {
+				return nil, fmt.Errorf("unexpected token %q in IN list for field %q", valTok.val, field)
+			}
+			vals = append(vals, tokenToWhereScalar(valTok, isID))
+		}
+		if p.peek().kind != wtRParen {
+			return nil, fmt.Errorf("unclosed '(' in IN clause for field %q", field)
+		}
+		p.next()
+		if len(vals) == 0 {
+			return nil, fmt.Errorf("empty IN list for field %q", field)
 		}
 		if negated {
-			return bson.M{field: bson.M{"$nin": vals}}
+			return bson.M{field: bson.M{"$nin": vals}}, nil
 		}
-		return bson.M{field: bson.M{"$in": vals}}
+		return bson.M{field: bson.M{"$in": vals}}, nil
 
 	case wtLike:
 		p.next()
 		patTok := p.next()
+		if patTok.kind != wtString && patTok.kind != wtIdent {
+			return nil, fmt.Errorf("expected pattern after LIKE for field %q", field)
+		}
 		pattern := regexp.QuoteMeta(patTok.val)
 		pattern = strings.ReplaceAll(pattern, "%", ".*")
 		pattern = strings.ReplaceAll(pattern, "_", ".")
 		regexCond := bson.M{"$regex": "^" + pattern + "$", "$options": "i"}
 		if negated {
-			return bson.M{field: bson.M{"$not": regexCond}}
+			return bson.M{field: bson.M{"$not": regexCond}}, nil
 		}
-		return bson.M{field: regexCond}
+		return bson.M{field: regexCond}, nil
 
 	case wtBetween:
 		p.next()
 		lowTok := p.next()
-		if p.peek().kind == wtAnd {
-			p.next()
+		if !isWhereValueToken(lowTok.kind) {
+			return nil, fmt.Errorf("expected lower bound after BETWEEN for field %q", field)
 		}
+		if p.peek().kind != wtAnd {
+			return nil, fmt.Errorf("expected AND in BETWEEN clause for field %q", field)
+		}
+		p.next()
 		highTok := p.next()
+		if !isWhereValueToken(highTok.kind) {
+			return nil, fmt.Errorf("expected upper bound after BETWEEN ... AND for field %q", field)
+		}
 		low := tokenToWhereScalar(lowTok, isID)
 		high := tokenToWhereScalar(highTok, isID)
 		if negated {
-			return bson.M{"$or": []bson.M{{field: bson.M{"$lt": low}}, {field: bson.M{"$gt": high}}}}
+			return bson.M{"$or": []bson.M{{field: bson.M{"$lt": low}}, {field: bson.M{"$gt": high}}}}, nil
 		}
-		return bson.M{field: bson.M{"$gte": low, "$lte": high}}
+		return bson.M{field: bson.M{"$gte": low, "$lte": high}}, nil
 
 	case wtOp:
 		op := p.next().val
 		valTok := p.next()
+		if !isWhereValueToken(valTok.kind) {
+			return nil, fmt.Errorf("expected value after operator %q for field %q, got %q", op, field, valTok.val)
+		}
 		val := tokenToWhereScalar(valTok, isID)
 		switch op {
 		case "=":
-			return bson.M{field: val}
+			return bson.M{field: val}, nil
 		case "!=", "<>":
-			return bson.M{field: bson.M{"$ne": val}}
+			return bson.M{field: bson.M{"$ne": val}}, nil
 		case ">":
-			return bson.M{field: bson.M{"$gt": val}}
+			return bson.M{field: bson.M{"$gt": val}}, nil
 		case ">=":
-			return bson.M{field: bson.M{"$gte": val}}
+			return bson.M{field: bson.M{"$gte": val}}, nil
 		case "<":
-			return bson.M{field: bson.M{"$lt": val}}
+			return bson.M{field: bson.M{"$lt": val}}, nil
 		case "<=":
-			return bson.M{field: bson.M{"$lte": val}}
+			return bson.M{field: bson.M{"$lte": val}}, nil
+		default:
+			return nil, fmt.Errorf("unsupported operator %q in WHERE clause", op)
 		}
 	}
 
-	return nil
+	return nil, fmt.Errorf("expected comparison operator after field %q in WHERE clause", field)
 }
 
 func tokenToWhereScalar(tok whereToken, isID bool) any {

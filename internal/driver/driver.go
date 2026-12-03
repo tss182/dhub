@@ -75,9 +75,13 @@ type IndexMeta struct {
 	Granularity int      `json:"granularity,omitempty"`
 
 	// MySQL / MariaDB index details, parallel to Columns. All optional.
-	SubParts   []int `json:"subParts,omitempty"`   // prefix length per column, 0 = whole column
+	SubParts   []int  `json:"subParts,omitempty"`   // prefix length per column, 0 = whole column
 	Descending []bool `json:"descending,omitempty"` // true for a DESC key part
-	IsVisible  *bool `json:"isVisible,omitempty"`  // MySQL invisible index / MariaDB ignored index
+	IsVisible  *bool  `json:"isVisible,omitempty"`  // MySQL invisible index / MariaDB ignored index
+
+	// MSSQL index details.
+	IncludedColumns []string `json:"includedColumns,omitempty"`
+	Filter          string   `json:"filter,omitempty"`
 }
 
 type ObjectSummary struct {

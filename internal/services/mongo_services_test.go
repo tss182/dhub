@@ -1,6 +1,8 @@
 package services
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"dhub/internal/store"
@@ -58,4 +60,39 @@ func indexString(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestMongoPortableToolStubRejected(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, tool := range []string{"mongodump", "mongorestore"} {
+		if err := writePortableToolExecutable(tmpDir, "mongodb", tool); err == nil {
+			t.Fatalf("expected writePortableToolExecutable(%q) to fail for mongodb", tool)
+		}
+
+		fakePath := filepath.Join(tmpDir, tool)
+		stub := "#!/bin/sh\n# " + dhubPortableToolMarker + "\necho fake\n"
+		if err := os.WriteFile(fakePath, []byte(stub), 0755); err != nil {
+			t.Fatalf("failed to write fake stub: %v", err)
+		}
+
+		if verifyBinaryRunnable(fakePath) {
+			t.Errorf("verifyBinaryRunnable(%q) = true for portable stub; want false", fakePath)
+		}
+		if _, _, err := resolveBackupToolPathWithDriver("mongodb", fakePath, "", tool); err == nil {
+			t.Errorf("resolveBackupToolPathWithDriver(%q) unexpectedly accepted portable stub", fakePath)
+		}
+
+		svc := &SchemaService{}
+		mode := "backup"
+		if tool == "mongorestore" {
+			mode = "restore"
+		}
+		status, err := svc.CheckBackupToolStatus("mongodb", mode, "", fakePath)
+		if err != nil {
+			t.Fatalf("CheckBackupToolStatus returned error: %v", err)
+		}
+		if status.Installed {
+			t.Errorf("CheckBackupToolStatus reported Installed=true for fake portable stub %q", fakePath)
+		}
+	}
 }

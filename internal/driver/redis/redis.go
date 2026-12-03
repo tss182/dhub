@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/big"
 	"regexp"
 	"sort"
 	"strconv"
@@ -217,8 +219,7 @@ func (r *RedisDriver) GetTableStructure(ctx context.Context, database, schema, t
 	dbNum := ParseDB(database)
 	conn := r.clientForDB(dbNum)
 
-	cleanTable := extractKeyName(table)
-	if cleanTable == "keys" || cleanTable == "*" {
+	if table == "keys" || table == "*" {
 		return &driver.TableStructure{
 			Schema: database,
 			Name:   "keys",
@@ -304,19 +305,124 @@ func (r *RedisDriver) GetTableStructure(ctx context.Context, database, schema, t
 }
 
 var (
-	selectCountRegex = regexp.MustCompile(`(?i)^\s*SELECT\s+COUNT\(\*\)\s+FROM\s+([^\s;]+)`)
-	selectStarRegex  = regexp.MustCompile(`(?i)^\s*SELECT\s+\*\s+FROM\s+([^\s;]+)`)
+	pseudoSelectPrefixRegex = regexp.MustCompile(`(?i)^\s*SELECT\s+(COUNT\(\*\)|\*)\s+FROM\s+`)
+	redisDBPrefixRegex      = regexp.MustCompile(`(?i)^db\d+$`)
 )
+
+// scanQuotedSegment reads a leading quoted identifier ("...", `...`, or '...')
+// and returns the unquoted content, the remaining string, and whether a valid
+// quoted segment was found.
+func scanQuotedSegment(s string) (string, string, bool) {
+	if s == "" {
+		return "", s, false
+	}
+	quote := s[0]
+	if quote != '"' && quote != '`' && quote != '\'' {
+		return "", s, false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' && i+1 < len(s) {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if ch == quote {
+			if i+1 < len(s) && s[i+1] == quote {
+				b.WriteByte(quote)
+				i++
+				continue
+			}
+			return b.String(), s[i+1:], true
+		}
+		b.WriteByte(ch)
+	}
+	return "", s, false
+}
+
+// parsePseudoSelect parses a pseudo-SQL SELECT * FROM <table> or SELECT COUNT(*) FROM <table>
+// while preserving dots, spaces, and semicolons inside quoted table/key identifiers.
+func parsePseudoSelect(rawSQL string) (isCount bool, tableExpr string, ok bool) {
+	loc := pseudoSelectPrefixRegex.FindStringSubmatchIndex(rawSQL)
+	if loc == nil {
+		return false, "", false
+	}
+	isCount = strings.EqualFold(rawSQL[loc[2]:loc[3]], "COUNT(*)")
+	rest := strings.TrimSpace(rawSQL[loc[1]:])
+	if rest == "" {
+		return false, "", false
+	}
+
+	var expr strings.Builder
+	readSegment := func(s string) (seg string, rem string) {
+		if s == "" {
+			return "", ""
+		}
+		if s[0] == '"' || s[0] == '`' || s[0] == '\'' {
+			if _, after, closed := scanQuotedSegment(s); closed {
+				consumed := len(s) - len(after)
+				return s[:consumed], after
+			}
+		}
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case ' ', '\t', '\r', '\n', ';', '(', '.':
+				return s[:i], s[i:]
+			}
+		}
+		return s, ""
+	}
+
+	seg, rem := readSegment(rest)
+	if seg == "" {
+		return false, "", false
+	}
+	expr.WriteString(seg)
+	for strings.HasPrefix(rem, ".") {
+		nextSeg, nextRem := readSegment(rem[1:])
+		if nextSeg == "" {
+			break
+		}
+		expr.WriteByte('.')
+		expr.WriteString(nextSeg)
+		rem = nextRem
+	}
+	return isCount, expr.String(), true
+}
 
 func extractKeyName(raw string) string {
 	raw = strings.TrimSpace(raw)
-	// Remove database prefixes like `db0`.`mykey` or "db0"."mykey"
-	if strings.Contains(raw, ".") {
-		parts := strings.SplitN(raw, ".", 2)
-		raw = parts[1]
+	if raw == "" {
+		return ""
 	}
-	raw = strings.Trim(raw, "\"`'")
-	return raw
+	if raw[0] == '"' || raw[0] == '`' || raw[0] == '\'' {
+		if token, rest, ok := scanQuotedSegment(raw); ok {
+			rest = strings.TrimSpace(rest)
+			if rest == "" {
+				return token
+			}
+			if strings.HasPrefix(rest, ".") && redisDBPrefixRegex.MatchString(token) {
+				rem := strings.TrimSpace(rest[1:])
+				if t2, _, ok2 := scanQuotedSegment(rem); ok2 {
+					return t2
+				}
+				return strings.Trim(rem, "\"`'")
+			}
+			return token
+		}
+	}
+	if dotIdx := strings.IndexByte(raw, '.'); dotIdx != -1 {
+		prefix := raw[:dotIdx]
+		if redisDBPrefixRegex.MatchString(prefix) {
+			rem := strings.TrimSpace(raw[dotIdx+1:])
+			if t2, _, ok2 := scanQuotedSegment(rem); ok2 {
+				return t2
+			}
+			return strings.Trim(rem, "\"`'")
+		}
+	}
+	return strings.Trim(raw, "\"`'")
 }
 
 func isBlockingConsoleCommand(cmd string) bool {
@@ -358,9 +464,12 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		}
 	}
 
-	// 1. Check for Pseudo-SQL SELECT COUNT(*) FROM <table>
-	if m := selectCountRegex.FindStringSubmatch(rawSQL); len(m) == 2 {
-		key := extractKeyName(m[1])
+	// 1. Check for Pseudo-SQL SELECT COUNT(*) FROM <table> or SELECT * FROM <table>
+	if isCount, tableExpr, ok := parsePseudoSelect(rawSQL); ok {
+		key := extractKeyName(tableExpr)
+		if !isCount {
+			return r.executeTableQuery(ctx, conn, req, key, start)
+		}
 		count := int64(0)
 		if key == "keys" || key == "*" {
 			count, _ = conn.DBSize(ctx).Result()
@@ -395,12 +504,6 @@ func (r *RedisDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 			RowsAffected: 1,
 			ElapsedMs:    time.Since(start).Milliseconds(),
 		}, nil
-	}
-
-	// 2. Check for Pseudo-SQL SELECT * FROM <table>
-	if m := selectStarRegex.FindStringSubmatch(rawSQL); len(m) == 2 {
-		key := extractKeyName(m[1])
-		return r.executeTableQuery(ctx, conn, req, key, start)
 	}
 
 	// 3. Otherwise treat as Redis command(s) (split by newlines or semicolons)
@@ -750,24 +853,152 @@ func (r *RedisDriver) executeTableQuery(ctx context.Context, conn *redis.Client,
 }
 
 var (
-	scanWherePatternRegex  = regexp.MustCompile(`(?i)(?:MATCH|LIKE|=)\s*['"]([^'"]+)['"]`)
-	keysFilterPatternRegex = regexp.MustCompile(`(?i)(?:['"]%?([^'"%]+)%?['"]|WHERE\s*\(\s*([^\s)]+)\s*\))`)
+	keyWherePatternRegex  = regexp.MustCompile(`(?i)\bkey\s+(?:MATCH|LIKE|=)\s*['"]([^'"]+)['"]`)
+	typeWherePatternRegex = regexp.MustCompile(`(?i)\btype\s*=\s*['"]([^'"]+)['"]`)
+	scanWherePatternRegex = regexp.MustCompile(`(?i)(?:MATCH|LIKE|=)\s*['"]([^'"]+)['"]`)
+	bareWherePatternRegex = regexp.MustCompile(`(?i)WHERE\s*\(\s*([^\s)]+)\s*\)`)
 )
 
-func extractScanPattern(rawSQL string) string {
+func normalizeScanGlob(p string) string {
+	p = strings.ReplaceAll(p, "%", "*")
+	if !strings.ContainsAny(p, "*?[") {
+		p = "*" + p + "*"
+	}
+	return p
+}
+
+func extractScanFilters(rawSQL string) (scanPattern string, typeFilter string) {
+	scanPattern = "*"
 	if !strings.Contains(strings.ToUpper(rawSQL), "WHERE") {
-		return "*"
+		return scanPattern, ""
 	}
-	m := scanWherePatternRegex.FindStringSubmatch(rawSQL)
-	if len(m) > 1 && m[1] != "" {
-		p := m[1]
-		p = strings.ReplaceAll(p, "%", "*")
-		if !strings.Contains(p, "*") {
-			p = "*" + p + "*"
+	if m := typeWherePatternRegex.FindStringSubmatch(rawSQL); len(m) > 1 && m[1] != "" {
+		typeFilter = strings.TrimSpace(m[1])
+	}
+	if m := keyWherePatternRegex.FindStringSubmatch(rawSQL); len(m) > 1 && m[1] != "" {
+		return normalizeScanGlob(m[1]), typeFilter
+	}
+	if typeFilter == "" {
+		if m := scanWherePatternRegex.FindStringSubmatch(rawSQL); len(m) > 1 && m[1] != "" {
+			return normalizeScanGlob(m[1]), ""
 		}
-		return p
+		if m := bareWherePatternRegex.FindStringSubmatch(rawSQL); len(m) > 1 && m[1] != "" {
+			p := strings.Trim(m[1], `"'`)
+			if p != "" && !strings.EqualFold(p, "key") && !strings.EqualFold(p, "keys") {
+				return normalizeScanGlob(p), ""
+			}
+		}
 	}
-	return "*"
+	return scanPattern, typeFilter
+}
+
+func extractScanPattern(rawSQL string) string {
+	p, _ := extractScanFilters(rawSQL)
+	return p
+}
+
+// matchRedisGlob matches a string against a Redis-style glob pattern (*, ?, [abc], [a-z], [^a-z], \x).
+func matchRedisGlob(pattern, s string) bool {
+	pRunes := []rune(pattern)
+	sRunes := []rune(s)
+	return matchRedisGlobRunes(pRunes, sRunes)
+}
+
+func matchRedisGlobRunes(p, s []rune) bool {
+	for len(p) > 0 {
+		switch p[0] {
+		case '*':
+			for len(p) > 1 && p[1] == '*' {
+				p = p[1:]
+			}
+			if len(p) == 1 {
+				return true
+			}
+			for i := 0; i <= len(s); i++ {
+				if matchRedisGlobRunes(p[1:], s[i:]) {
+					return true
+				}
+			}
+			return false
+		case '?':
+			if len(s) == 0 {
+				return false
+			}
+			p = p[1:]
+			s = s[1:]
+		case '[':
+			if len(s) == 0 {
+				return false
+			}
+			end := -1
+			for i := 1; i < len(p); i++ {
+				if p[i] == '\\' && i+1 < len(p) {
+					i++
+					continue
+				}
+				if p[i] == ']' {
+					end = i
+					break
+				}
+			}
+			if end == -1 {
+				if s[0] != '[' {
+					return false
+				}
+				p = p[1:]
+				s = s[1:]
+				continue
+			}
+			class := p[1:end]
+			negated := false
+			if len(class) > 0 && (class[0] == '^' || class[0] == '!') {
+				negated = true
+				class = class[1:]
+			}
+			matched := false
+			ch := s[0]
+			for i := 0; i < len(class); i++ {
+				c := class[i]
+				if c == '\\' && i+1 < len(class) {
+					i++
+					c = class[i]
+				}
+				if i+2 < len(class) && class[i+1] == '-' {
+					hi := class[i+2]
+					if ch >= c && ch <= hi {
+						matched = true
+					}
+					i += 2
+				} else if ch == c {
+					matched = true
+				}
+			}
+			if negated {
+				matched = !matched
+			}
+			if !matched {
+				return false
+			}
+			p = p[end+1:]
+			s = s[1:]
+		case '\\':
+			if len(p) > 1 {
+				p = p[1:]
+			}
+			if len(s) == 0 || s[0] != p[0] {
+				return false
+			}
+			p = p[1:]
+			s = s[1:]
+		default:
+			if len(s) == 0 || s[0] != p[0] {
+				return false
+			}
+			p = p[1:]
+			s = s[1:]
+		}
+	}
+	return len(s) == 0
 }
 
 func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Client, req driver.QueryRequest, start time.Time) (*driver.QueryResult, error) {
@@ -789,15 +1020,29 @@ func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Clie
 		offset = 0
 	}
 
-	scanPattern := extractScanPattern(req.SQL)
+	scanPattern, typeFilter := extractScanFilters(req.SQL)
 	var allKeys []string
 	var cursor uint64
+	needsTypeFilter := false
+	useScanType := typeFilter != ""
 	for {
 		var batch []string
 		var err error
-		batch, cursor, err = conn.Scan(ctx, cursor, scanPattern, 500).Result()
-		if err != nil {
-			return nil, err
+		if useScanType {
+			batch, cursor, err = conn.ScanType(ctx, cursor, scanPattern, 500, typeFilter).Result()
+			if err != nil {
+				// Fallback for Redis < 6.0 or servers without SCAN TYPE support
+				useScanType = false
+				needsTypeFilter = true
+				cursor = 0
+				allKeys = nil
+				continue
+			}
+		} else {
+			batch, cursor, err = conn.Scan(ctx, cursor, scanPattern, 500).Result()
+			if err != nil {
+				return nil, err
+			}
 		}
 		allKeys = append(allKeys, batch...)
 		if cursor == 0 || len(allKeys) >= 10000 {
@@ -806,28 +1051,31 @@ func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Clie
 	}
 	sort.Strings(allKeys)
 
-	// In-memory filter if WHERE clause present
-	rawSQL := req.SQL
-	if strings.Contains(strings.ToUpper(rawSQL), "WHERE") {
-		filterPattern := ""
-		m := keysFilterPatternRegex.FindStringSubmatch(rawSQL)
-		if len(m) > 1 {
-			for _, sub := range m[1:] {
-				if sub != "" && !strings.EqualFold(sub, "key") && !strings.EqualFold(sub, "keys") {
-					filterPattern = strings.ToLower(sub)
-					break
-				}
+	// In-memory glob filter (handles case-insensitive LIKE and servers returning a superset)
+	if scanPattern != "" && scanPattern != "*" {
+		lowerPattern := strings.ToLower(scanPattern)
+		filtered := make([]string, 0, len(allKeys))
+		for _, k := range allKeys {
+			if matchRedisGlob(lowerPattern, strings.ToLower(k)) {
+				filtered = append(filtered, k)
 			}
 		}
-		if filterPattern != "" {
-			var filtered []string
-			for _, k := range allKeys {
-				if strings.Contains(strings.ToLower(k), filterPattern) {
-					filtered = append(filtered, k)
-				}
-			}
-			allKeys = filtered
+		allKeys = filtered
+	}
+	if needsTypeFilter && len(allKeys) > 0 {
+		typePipe := conn.Pipeline()
+		tCmds := make(map[string]*redis.StatusCmd, len(allKeys))
+		for _, k := range allKeys {
+			tCmds[k] = typePipe.Type(ctx, k)
 		}
+		_, _ = typePipe.Exec(ctx)
+		filtered := make([]string, 0, len(allKeys))
+		for _, k := range allKeys {
+			if cmd, ok := tCmds[k]; ok && cmd.Err() == nil && strings.EqualFold(cmd.Val(), typeFilter) {
+				filtered = append(filtered, k)
+			}
+		}
+		allKeys = filtered
 	}
 
 	end := offset + limit
@@ -950,6 +1198,85 @@ func (r *RedisDriver) executeKeysListQuery(ctx context.Context, conn *redis.Clie
 	}, nil
 }
 
+func toJSONSafeRedisValue(v any) any {
+	switch val := v.(type) {
+	case nil:
+		return nil
+	case float64:
+		if math.IsInf(val, 1) {
+			return "+inf"
+		}
+		if math.IsInf(val, -1) {
+			return "-inf"
+		}
+		if math.IsNaN(val) {
+			return "nan"
+		}
+		return val
+	case *big.Int:
+		if val == nil {
+			return nil
+		}
+		return val.String()
+	case map[any]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[fmt.Sprint(k)] = toJSONSafeRedisValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = toJSONSafeRedisValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = toJSONSafeRedisValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func formatNestedRedisValue(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "(nil)"
+	case string:
+		return val
+	case []byte:
+		return string(val)
+	case int, int64, uint64, bool:
+		return fmt.Sprint(val)
+	case float64:
+		if math.IsInf(val, 1) {
+			return "+inf"
+		}
+		if math.IsInf(val, -1) {
+			return "-inf"
+		}
+		if math.IsNaN(val) {
+			return "nan"
+		}
+		return strconv.FormatFloat(val, 'g', -1, 64)
+	case *big.Int:
+		if val == nil {
+			return "(nil)"
+		}
+		return val.String()
+	case []any, map[any]any, map[string]any, map[string]string:
+		if b, err := json.Marshal(toJSONSafeRedisValue(val)); err == nil {
+			return string(b)
+		}
+		return fmt.Sprint(val)
+	default:
+		return fmt.Sprintf("%v", val)
+	}
+}
+
 func formatRedisResult(cmd string, res any, err error) ([]driver.ColumnMeta, [][]any, int64, string) {
 	if err != nil {
 		if err == redis.Nil {
@@ -988,15 +1315,46 @@ func formatRedisResult(cmd string, res any, err error) ([]driver.ColumnMeta, [][
 		return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{v}}, 1, ""
 	case int64:
 		return []driver.ColumnMeta{{Name: "Result", DataType: "int64"}}, [][]any{{v}}, v, ""
+	case float64:
+		if math.IsInf(v, 1) {
+			return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{"+inf"}}, 1, ""
+		}
+		if math.IsInf(v, -1) {
+			return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{"-inf"}}, 1, ""
+		}
+		if math.IsNaN(v) {
+			return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{"nan"}}, 1, ""
+		}
+		return []driver.ColumnMeta{{Name: "Result", DataType: "float64"}}, [][]any{{v}}, 1, ""
+	case *big.Int:
+		if v == nil {
+			return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{"(nil)"}}, 0, ""
+		}
+		return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{v.String()}}, 1, ""
 	case bool:
 		return []driver.ColumnMeta{{Name: "Result", DataType: "boolean"}}, [][]any{{v}}, 1, ""
 	case []any:
 		upperCmd := strings.ToUpper(cmd)
+		if (upperCmd == "SCAN" || upperCmd == "HSCAN" || upperCmd == "SSCAN" || upperCmd == "ZSCAN") && len(v) == 2 {
+			if items, ok := v[1].([]any); ok {
+				cursorStr := fmt.Sprint(v[0])
+				rows := make([][]any, 0, len(items))
+				for i, item := range items {
+					rows = append(rows, []any{cursorStr, i + 1, formatNestedRedisValue(item)})
+				}
+				return []driver.ColumnMeta{
+					{Name: "Cursor", DataType: "string"},
+					{Name: "#", DataType: "integer"},
+					{Name: "Member/Key", DataType: "string"},
+				}, rows, int64(len(rows)), ""
+			}
+		}
+
 		// If command produces key-value pairs (like HGETALL or CONFIG GET) and even count
 		if (upperCmd == "HGETALL" || upperCmd == "CONFIG") && len(v)%2 == 0 {
 			var rows [][]any
 			for i := 0; i < len(v); i += 2 {
-				rows = append(rows, []any{fmt.Sprintf("%v", v[i]), fmt.Sprintf("%v", v[i+1])})
+				rows = append(rows, []any{formatNestedRedisValue(v[i]), formatNestedRedisValue(v[i+1])})
 			}
 			return []driver.ColumnMeta{
 				{Name: "Key", DataType: "string"},
@@ -1006,17 +1364,40 @@ func formatRedisResult(cmd string, res any, err error) ([]driver.ColumnMeta, [][
 
 		var rows [][]any
 		for i, item := range v {
-			rows = append(rows, []any{i + 1, fmt.Sprintf("%v", item)})
+			rows = append(rows, []any{i + 1, formatNestedRedisValue(item)})
 		}
 		return []driver.ColumnMeta{
 			{Name: "#", DataType: "integer"},
 			{Name: "Value", DataType: "string"},
 		}, rows, int64(len(rows)), ""
 
-	case map[string]string:
-		var rows [][]any
+	case map[any]any:
+		keys := make([]string, 0, len(v))
+		strMap := make(map[string]any, len(v))
 		for k, val := range v {
-			rows = append(rows, []any{k, val})
+			ks := fmt.Sprint(k)
+			keys = append(keys, ks)
+			strMap[ks] = val
+		}
+		sort.Strings(keys)
+		rows := make([][]any, 0, len(keys))
+		for _, k := range keys {
+			rows = append(rows, []any{k, formatNestedRedisValue(strMap[k])})
+		}
+		return []driver.ColumnMeta{
+			{Name: "Key", DataType: "string"},
+			{Name: "Value", DataType: "string"},
+		}, rows, int64(len(rows)), ""
+
+	case map[string]string:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		rows := make([][]any, 0, len(keys))
+		for _, k := range keys {
+			rows = append(rows, []any{k, v[k]})
 		}
 		return []driver.ColumnMeta{
 			{Name: "Key", DataType: "string"},
@@ -1026,7 +1407,7 @@ func formatRedisResult(cmd string, res any, err error) ([]driver.ColumnMeta, [][
 	case nil:
 		return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{"(nil)"}}, 0, ""
 	default:
-		return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{fmt.Sprintf("%v", v)}}, 1, ""
+		return []driver.ColumnMeta{{Name: "Result", DataType: "string"}}, [][]any{{formatNestedRedisValue(v)}}, 1, ""
 	}
 }
 
@@ -1055,10 +1436,11 @@ func (r *RedisDriver) GenerateDMLPreview(database, schema, table string, changes
 		return generateRediSearchDML(changes), nil
 	}
 	var statements []string
-	cleanTable := extractKeyName(table)
+	isKeysListView := table == "keys" || table == "*"
+	isSingleKeyView := !isKeysListView
 	for _, c := range changes {
 		targetKey := table
-		if cleanTable == "keys" || cleanTable == "*" {
+		if isKeysListView {
 			if k, ok := c.PrimaryKey["key"]; ok && fmt.Sprintf("%v", k) != "" {
 				targetKey = fmt.Sprintf("%v", k)
 			} else if k, ok := c.Changes["key"]; ok && fmt.Sprintf("%v", k) != "" {
@@ -1069,29 +1451,40 @@ func (r *RedisDriver) GenerateDMLPreview(database, schema, table string, changes
 
 		switch c.Type {
 		case "insert", "update":
-			if field, okField := c.PrimaryKey["field"]; okField && cleanTable != "keys" && cleanTable != "*" {
-				if val, ok := c.Changes["value"]; ok {
-					statements = append(statements, fmt.Sprintf("HSET %s %s %q", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", field)), fmt.Sprintf("%v", val)))
+			if field, okField := c.PrimaryKey["field"]; okField && isSingleKeyView {
+				oldField := fmt.Sprintf("%v", field)
+				newField := oldField
+				if nf, okNew := c.Changes["field"]; okNew && fmt.Sprintf("%v", nf) != "" {
+					newField = fmt.Sprintf("%v", nf)
+				}
+				valStr := ""
+				if val, ok := c.Changes["value"]; ok && val != nil {
+					valStr = fmt.Sprintf("%v", val)
+				}
+				if newField != oldField {
+					statements = append(statements, fmt.Sprintf("HSET %s %s %q; HDEL %s %s", qKey, formatRedisPreviewArg(newField), valStr, qKey, formatRedisPreviewArg(oldField)))
+				} else if _, ok := c.Changes["value"]; ok {
+					statements = append(statements, fmt.Sprintf("HSET %s %s %q", qKey, formatRedisPreviewArg(oldField), valStr))
 				}
 				continue
 			}
-			if fieldVal, hasFieldChange := c.Changes["field"]; hasFieldChange && cleanTable != "keys" && cleanTable != "*" {
+			if fieldVal, hasFieldChange := c.Changes["field"]; hasFieldChange && isSingleKeyView {
 				statements = append(statements, fmt.Sprintf("HSET %s %s %q", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", fieldVal)), fmt.Sprintf("%v", c.Changes["value"])))
 				continue
 			}
-			if idxVal, okIdx := c.PrimaryKey["index"]; okIdx && cleanTable != "keys" && cleanTable != "*" {
+			if idxVal, okIdx := c.PrimaryKey["index"]; okIdx && isSingleKeyView {
 				if val, ok := c.Changes["value"]; ok {
 					statements = append(statements, fmt.Sprintf("LSET %s %v %q", qKey, idxVal, fmt.Sprintf("%v", val)))
 				}
 				continue
 			}
-			if _, okIdx := c.Changes["index"]; okIdx && cleanTable != "keys" && cleanTable != "*" {
+			if _, okIdx := c.Changes["index"]; okIdx && isSingleKeyView {
 				if val, ok := c.Changes["value"]; ok {
 					statements = append(statements, fmt.Sprintf("RPUSH %s %q", qKey, fmt.Sprintf("%v", val)))
 				}
 				continue
 			}
-			if member, okMember := c.PrimaryKey["member"]; okMember && cleanTable != "keys" && cleanTable != "*" {
+			if member, okMember := c.PrimaryKey["member"]; okMember && isSingleKeyView {
 				if score, okScore := c.Changes["score"]; okScore {
 					statements = append(statements, fmt.Sprintf("ZADD %s %v %s", qKey, score, formatRedisPreviewArg(fmt.Sprintf("%v", member))))
 				} else if newMember, okNew := c.Changes["member"]; okNew {
@@ -1099,12 +1492,44 @@ func (r *RedisDriver) GenerateDMLPreview(database, schema, table string, changes
 				}
 				continue
 			}
-			if memberVal, okMember := c.Changes["member"]; okMember && cleanTable != "keys" && cleanTable != "*" {
+			if memberVal, okMember := c.Changes["member"]; okMember && isSingleKeyView {
 				if score, okScore := c.Changes["score"]; okScore {
 					statements = append(statements, fmt.Sprintf("ZADD %s %v %s", qKey, score, formatRedisPreviewArg(fmt.Sprintf("%v", memberVal))))
 				} else {
 					statements = append(statements, fmt.Sprintf("SADD %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", memberVal))))
 				}
+				continue
+			}
+			if pathVal, okPath := c.PrimaryKey["path"]; okPath && isSingleKeyView {
+				pathStr := fmt.Sprintf("%v", pathVal)
+				if np, okNP := c.Changes["path"]; okNP && fmt.Sprintf("%v", np) != "" {
+					pathStr = fmt.Sprintf("%v", np)
+				}
+				if val, ok := c.Changes["value"]; ok {
+					statements = append(statements, fmt.Sprintf("JSON.SET %s %s %q", qKey, formatRedisPreviewArg(pathStr), fmt.Sprintf("%v", val)))
+				}
+				continue
+			}
+			if pathVal, okPath := c.Changes["path"]; okPath && isSingleKeyView {
+				pathStr := fmt.Sprintf("%v", pathVal)
+				if pathStr == "" {
+					pathStr = "$"
+				}
+				if val, ok := c.Changes["value"]; ok {
+					statements = append(statements, fmt.Sprintf("JSON.SET %s %s %q", qKey, formatRedisPreviewArg(pathStr), fmt.Sprintf("%v", val)))
+				}
+				continue
+			}
+			if _, okID := c.PrimaryKey["id"]; okID && isSingleKeyView {
+				statements = append(statements, fmt.Sprintf("-- Redis Stream entries on %s are immutable", qKey))
+				continue
+			}
+			if fieldsVal, okFields := c.Changes["fields"]; okFields && isSingleKeyView {
+				idStr := "*"
+				if idVal, okID := c.Changes["id"]; okID && fmt.Sprintf("%v", idVal) != "" {
+					idStr = fmt.Sprintf("%v", idVal)
+				}
+				statements = append(statements, fmt.Sprintf("XADD %s %s %s", qKey, formatRedisPreviewArg(idStr), fmt.Sprintf("%v", fieldsVal)))
 				continue
 			}
 			if val, ok := c.Changes["value"]; ok {
@@ -1131,15 +1556,15 @@ func (r *RedisDriver) GenerateDMLPreview(database, schema, table string, changes
 				}
 			}
 		case "delete":
-			if field, okField := c.PrimaryKey["field"]; okField && cleanTable != "keys" && cleanTable != "*" {
+			if field, okField := c.PrimaryKey["field"]; okField && isSingleKeyView {
 				statements = append(statements, fmt.Sprintf("HDEL %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", field))))
-			} else if idxVal, okIdx := c.PrimaryKey["index"]; okIdx && cleanTable != "keys" && cleanTable != "*" {
+			} else if idxVal, okIdx := c.PrimaryKey["index"]; okIdx && isSingleKeyView {
 				statements = append(statements, fmt.Sprintf("-- remove list item at index %v from %s (atomic Lua LSET + LREM)", idxVal, qKey))
-			} else if member, okMember := c.PrimaryKey["member"]; okMember && cleanTable != "keys" && cleanTable != "*" {
+			} else if member, okMember := c.PrimaryKey["member"]; okMember && isSingleKeyView {
 				statements = append(statements, fmt.Sprintf("SREM/ZREM %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", member))))
-			} else if idVal, okID := c.PrimaryKey["id"]; okID && cleanTable != "keys" && cleanTable != "*" {
+			} else if idVal, okID := c.PrimaryKey["id"]; okID && isSingleKeyView {
 				statements = append(statements, fmt.Sprintf("XDEL %s %s", qKey, formatRedisPreviewArg(fmt.Sprintf("%v", idVal))))
-			} else if pathVal, okPath := c.PrimaryKey["path"]; okPath && cleanTable != "keys" && cleanTable != "*" {
+			} else if pathVal, okPath := c.PrimaryKey["path"]; okPath && isSingleKeyView {
 				pathStr := fmt.Sprintf("%v", pathVal)
 				if pathStr == "$" || pathStr == "" {
 					statements = append(statements, fmt.Sprintf("-- cannot delete root JSON path '$' on %s (use Delete Key instead)", qKey))
@@ -1281,13 +1706,14 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 		return applyRediSearchChanges(ctx, conn, changes)
 	}
 
-	cleanTable := extractKeyName(table)
+	isKeysListView := table == "keys" || table == "*"
+	isSingleKeyView := !isKeysListView
 	var affected int64
 	listDeletes := make(map[string][]int64)
 	var listDeleteKeys []string
 	for _, c := range changes {
 		targetKey := table
-		if cleanTable == "keys" || cleanTable == "*" {
+		if isKeysListView {
 			if k, ok := c.PrimaryKey["key"]; ok && fmt.Sprintf("%v", k) != "" {
 				targetKey = fmt.Sprintf("%v", k)
 			} else if k, ok := c.Changes["key"]; ok && fmt.Sprintf("%v", k) != "" {
@@ -1299,7 +1725,6 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 		case "insert", "update":
 			var rowUpdated bool
 			var ttlApplied bool
-			isSingleKeyView := cleanTable != "keys" && cleanTable != "*"
 			kType := ""
 			if isSingleKeyView {
 				kType, _ = conn.Type(ctx, targetKey).Result()
@@ -1307,8 +1732,32 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 
 			// Hash mutations
 			if field, okField := c.PrimaryKey["field"]; okField && isSingleKeyView {
-				if val, ok := c.Changes["value"]; ok {
-					if err := conn.HSet(ctx, targetKey, fmt.Sprintf("%v", field), fmt.Sprintf("%v", val)).Err(); err != nil {
+				oldField := fmt.Sprintf("%v", field)
+				newField := oldField
+				if nf, okNew := c.Changes["field"]; okNew && fmt.Sprintf("%v", nf) != "" {
+					newField = fmt.Sprintf("%v", nf)
+				}
+				if newField != oldField {
+					var valStr string
+					if val, ok := c.Changes["value"]; ok && val != nil {
+						valStr = fmt.Sprintf("%v", val)
+					} else {
+						curVal, gErr := conn.HGet(ctx, targetKey, oldField).Result()
+						if gErr != nil && gErr != redis.Nil {
+							return affected, fmt.Errorf("HGET failed on %q: %w", targetKey, gErr)
+						}
+						valStr = curVal
+					}
+					if _, err := conn.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+						pipe.HSet(ctx, targetKey, newField, valStr)
+						pipe.HDel(ctx, targetKey, oldField)
+						return nil
+					}); err != nil {
+						return affected, fmt.Errorf("HSET/HDEL failed on %q: %w", targetKey, err)
+					}
+					rowUpdated = true
+				} else if val, ok := c.Changes["value"]; ok {
+					if err := conn.HSet(ctx, targetKey, oldField, fmt.Sprintf("%v", val)).Err(); err != nil {
 						return affected, fmt.Errorf("HSET failed on %q: %w", targetKey, err)
 					}
 					rowUpdated = true
@@ -1423,6 +1872,57 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 					return affected, fmt.Errorf("SADD failed on %q: %w", targetKey, err)
 				}
 				rowUpdated = true
+			} else if kType == "ReJSON-RL" || kType == "json" {
+				pathStr := "$"
+				if p, okP := c.Changes["path"]; okP && fmt.Sprintf("%v", p) != "" {
+					pathStr = fmt.Sprintf("%v", p)
+				} else if p, okP := c.PrimaryKey["path"]; okP && fmt.Sprintf("%v", p) != "" {
+					pathStr = fmt.Sprintf("%v", p)
+				}
+				val, okVal := c.Changes["value"]
+				if !okVal {
+					return affected, fmt.Errorf("JSON.SET requires a 'value' on %q (%s)", targetKey, pathStr)
+				}
+				valStr := fmt.Sprintf("%v", val)
+				if !json.Valid([]byte(valStr)) {
+					return affected, fmt.Errorf("invalid JSON value for %q (%s)", targetKey, pathStr)
+				}
+				if err := conn.Do(ctx, "JSON.SET", targetKey, pathStr, valStr).Err(); err != nil {
+					return affected, fmt.Errorf("JSON.SET failed on %q (%s): %w", targetKey, pathStr, err)
+				}
+				rowUpdated = true
+			} else if kType == "stream" {
+				if _, hasID := c.PrimaryKey["id"]; hasID || c.Type == "update" {
+					return affected, fmt.Errorf("Redis Stream entries on %q are immutable and cannot be updated in-place", targetKey)
+				}
+				idStr := "*"
+				if idVal, okID := c.Changes["id"]; okID && fmt.Sprintf("%v", idVal) != "" {
+					idStr = fmt.Sprintf("%v", idVal)
+				}
+				fieldsVal, okFields := c.Changes["fields"]
+				if !okFields || fieldsVal == nil {
+					return affected, fmt.Errorf("stream insert requires a non-empty JSON object for 'fields'")
+				}
+				var fieldsMap map[string]any
+				switch fv := fieldsVal.(type) {
+				case map[string]any:
+					fieldsMap = fv
+				default:
+					if err := json.Unmarshal([]byte(fmt.Sprintf("%v", fv)), &fieldsMap); err != nil {
+						return affected, fmt.Errorf("invalid JSON for stream 'fields': %w", err)
+					}
+				}
+				if len(fieldsMap) == 0 {
+					return affected, fmt.Errorf("stream insert requires at least one field in 'fields'")
+				}
+				if err := conn.XAdd(ctx, &redis.XAddArgs{
+					Stream: targetKey,
+					ID:     idStr,
+					Values: fieldsMap,
+				}).Err(); err != nil {
+					return affected, fmt.Errorf("XADD failed on %q: %w", targetKey, err)
+				}
+				rowUpdated = true
 			} else {
 				// String or keys-list view: guard against overwriting structured keys with SET
 				if val, ok := c.Changes["value"]; ok {
@@ -1475,7 +1975,6 @@ func (r *RedisDriver) ApplyChanges(ctx context.Context, database, schema, table 
 				affected++
 			}
 		case "delete":
-			isSingleKeyView := cleanTable != "keys" && cleanTable != "*"
 			if field, okField := c.PrimaryKey["field"]; okField && isSingleKeyView {
 				n, err := conn.HDel(ctx, targetKey, fmt.Sprintf("%v", field)).Result()
 				if err != nil {

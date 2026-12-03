@@ -279,7 +279,7 @@ export const ConsoleList: React.FC<ConsoleListProps> = ({ onRename, hideHeader =
     } else if (caps.category === 'keyvalue') {
       starter = `-- Redis Query Console for ${targetDb}\n-- Type Redis commands directly (e.g. SCAN 0 MATCH user:* COUNT 100, GET key, HGETALL key)\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nSCAN 0 MATCH * COUNT 100\n`;
     } else if (caps.category === 'document') {
-      starter = `-- MongoDB Query Console for ${targetDb}\n-- ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nshow collections;\n`;
+      starter = `// MongoDB Query Console for ${targetDb}\n// ${isMac ? 'Cmd' : 'Ctrl'}+Enter to execute\n\nshow collections;\n`;
     }
 
     createConsole(conn.id, targetDb, targetSchema, title, starter);

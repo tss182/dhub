@@ -41,7 +41,7 @@ func wrapSelectForPaging(stmt string, limit, offset int, dialect string) (string
 	if !strings.HasPrefix(upper, "SELECT") && !isCTE {
 		return "", false
 	}
-	for _, kw := range []string{" LIMIT ", " OFFSET ", " FETCH ", " FOR UPDATE", " INTO ", " FORMAT ", " WITH TOTALS", "--", "/*"} {
+	for _, kw := range []string{" LIMIT ", " OFFSET ", " FETCH ", " FOR UPDATE", " FOR JSON", " FOR XML", " FOR BROWSE", " INTO ", " FORMAT ", " WITH TOTALS", "--", "/*"} {
 		if strings.Contains(upper, kw) {
 			return "", false
 		}
@@ -356,6 +356,8 @@ func ExecuteStatementsWithDialect(ctx context.Context, execer QueryExecer, req Q
 				errLower := strings.ToLower(err.Error())
 				if strings.Contains(errLower, "duplicate column") ||
 					strings.Contains(errLower, "specified more than once") ||
+					strings.Contains(errLower, "specified multiple times") ||
+					strings.Contains(errLower, "no column name was specified") ||
 					strings.Contains(errLower, "ambiguous") {
 					// Derived-table wrapping can fail on duplicate column names in joins.
 					stmtOffset = offset

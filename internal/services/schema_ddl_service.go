@@ -244,7 +244,7 @@ ORDER BY t.typname`, escSch)
 				objectCount++
 				continue
 			}
-			if !strings.HasSuffix(ddl, ";") {
+			if !strings.HasSuffix(ddl, ";") && !strings.HasSuffix(ddl, "/") {
 				ddl += ";"
 			}
 			if sch != "" && sch != database {
@@ -425,18 +425,17 @@ func (s *SchemaService) GetObjectDDL(connectionID, database, schema, objectType,
 		}
 
 	case "oracle":
-		oraType := strings.ToUpper(objType)
-		if oraType == "ROUTINE" {
-			oraType = "PROCEDURE"
-		} else if oraType == "MATERIALIZED_VIEW" {
-			oraType = "MATERIALIZED_VIEW"
+		execQuery := func(sqlText string, limit int) (*driver.QueryResult, error) {
+			return drv.Execute(ctx, driver.QueryRequest{
+				ExecutionID:  "ddl-" + fmt.Sprintf("%d", time.Now().UnixNano()),
+				ConnectionID: connectionID,
+				Database:     database,
+				Schema:       schema,
+				SQL:          sqlText,
+				Limit:        limit,
+			})
 		}
-		if schema != "" && schema != "main" {
-			q := fmt.Sprintf(`SELECT DBMS_METADATA.GET_DDL('%s', '%s', '%s') FROM DUAL`, escLit(oraType), escLit(objName), escLit(schema))
-			return execSingleCell(q, 0)
-		}
-		q := fmt.Sprintf(`SELECT DBMS_METADATA.GET_DDL('%s', '%s') FROM DUAL`, escLit(oraType), escLit(objName))
-		return execSingleCell(q, 0)
+		return s.getOracleObjectDDL(schema, objType, objName, execSingleCell, execQuery)
 	}
 
 	st, sErr := drv.GetTableStructure(ctx, database, schema, objName)
@@ -444,4 +443,206 @@ func (s *SchemaService) GetObjectDDL(connectionID, database, schema, objectType,
 		return st.DDL, nil
 	}
 	return "", fmt.Errorf("DDL extraction is not supported for %s '%s' on %s", objType, objName, drvName)
+}
+
+func resolveOracleMetadataObjectType(objectType string) string {
+	norm := strings.ToLower(strings.TrimSpace(objectType))
+	switch norm {
+	case "table":
+		return "TABLE"
+	case "view":
+		return "VIEW"
+	case "materialized_view", "mview", "materialized view":
+		return "MATERIALIZED_VIEW"
+	case "sequence":
+		return "SEQUENCE"
+	case "trigger":
+		return "TRIGGER"
+	case "procedure":
+		return "PROCEDURE"
+	case "function":
+		return "FUNCTION"
+	case "package":
+		return "PACKAGE"
+	case "package_body", "package body":
+		return "PACKAGE_BODY"
+	case "type":
+		return "TYPE"
+	case "type_body", "type body":
+		return "TYPE_BODY"
+	case "synonym":
+		return "SYNONYM"
+	case "index":
+		return "INDEX"
+	case "routine", "":
+		return ""
+	default:
+		return strings.ReplaceAll(strings.ToUpper(norm), " ", "_")
+	}
+}
+
+func oracleSourceTypeForMetadata(oraType string) string {
+	switch strings.ToUpper(strings.TrimSpace(oraType)) {
+	case "PACKAGE_BODY":
+		return "PACKAGE BODY"
+	case "TYPE_BODY":
+		return "TYPE BODY"
+	case "PROCEDURE", "FUNCTION", "PACKAGE", "TYPE", "TRIGGER":
+		return strings.ToUpper(strings.TrimSpace(oraType))
+	default:
+		return ""
+	}
+}
+
+func escapeOracleLiteral(v string) string {
+	return strings.ReplaceAll(v, "'", "''")
+}
+
+func buildOracleMetadataDDLQuery(oraType, schema, objName string) string {
+	setup := "BEGIN " +
+		"DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE); " +
+		"DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'STORAGE', FALSE); " +
+		"DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE); " +
+		"END;"
+	if schema != "" && !strings.EqualFold(schema, "main") {
+		return fmt.Sprintf("%s\nSELECT DBMS_METADATA.GET_DDL('%s', '%s', '%s') FROM DUAL",
+			setup, escapeOracleLiteral(oraType), escapeOracleLiteral(objName), escapeOracleLiteral(schema))
+	}
+	return fmt.Sprintf("%s\nSELECT DBMS_METADATA.GET_DDL('%s', '%s') FROM DUAL",
+		setup, escapeOracleLiteral(oraType), escapeOracleLiteral(objName))
+}
+
+func buildOracleSourceFallbackQuery(sourceType, schema, objName string) string {
+	if schema != "" && !strings.EqualFold(schema, "main") {
+		return fmt.Sprintf(
+			`SELECT TEXT FROM ALL_SOURCE WHERE OWNER = '%s' AND NAME = '%s' AND TYPE = '%s' ORDER BY LINE`,
+			escapeOracleLiteral(schema), escapeOracleLiteral(objName), escapeOracleLiteral(sourceType),
+		)
+	}
+	return fmt.Sprintf(
+		`SELECT TEXT FROM USER_SOURCE WHERE NAME = '%s' AND TYPE = '%s' ORDER BY LINE`,
+		escapeOracleLiteral(objName), escapeOracleLiteral(sourceType),
+	)
+}
+
+func formatOracleSourceLines(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	hasNewline := false
+	for _, l := range lines {
+		if strings.Contains(l, "\n") {
+			hasNewline = true
+			break
+		}
+	}
+	sep := ""
+	if !hasNewline {
+		sep = "\n"
+	}
+	body := strings.TrimSpace(strings.Join(lines, sep))
+	if body == "" {
+		return ""
+	}
+	upper := strings.ToUpper(body)
+	if !strings.HasPrefix(upper, "CREATE ") {
+		body = "CREATE OR REPLACE " + body
+	}
+	return body
+}
+
+func (s *SchemaService) getOracleObjectDDL(
+	schema, objType, objName string,
+	execSingleCell func(sqlText string, colIdx int) (string, error),
+	execQuery func(sqlText string, limit int) (*driver.QueryResult, error),
+) (string, error) {
+	targetSchema := schema
+	if strings.EqualFold(targetSchema, "main") {
+		targetSchema = ""
+	}
+	targetLabel := objName
+	if targetSchema != "" {
+		targetLabel = targetSchema + "." + objName
+	}
+
+	fetchSource := func(srcType string) (string, error) {
+		q := buildOracleSourceFallbackQuery(srcType, targetSchema, objName)
+		res, qErr := execQuery(q, 10000)
+		if qErr != nil {
+			return "", qErr
+		}
+		if res == nil || len(res.Rows) == 0 {
+			return "", fmt.Errorf("source not found")
+		}
+		lines := make([]string, 0, len(res.Rows))
+		for _, row := range res.Rows {
+			if len(row) > 0 && row[0] != nil {
+				lines = append(lines, fmt.Sprint(row[0]))
+			}
+		}
+		ddl := formatOracleSourceLines(lines)
+		if ddl == "" {
+			return "", fmt.Errorf("empty source")
+		}
+		return ddl, nil
+	}
+
+	fetchOneType := func(oraType string) (string, error) {
+		q := buildOracleMetadataDDLQuery(oraType, targetSchema, objName)
+		ddl, metaErr := execSingleCell(q, 0)
+		if metaErr == nil && ddl != "" {
+			return ddl, nil
+		}
+		if srcType := oracleSourceTypeForMetadata(oraType); srcType != "" {
+			if srcDDL, srcErr := fetchSource(srcType); srcErr == nil && srcDDL != "" {
+				if oraType == "PACKAGE" {
+					if bodyDDL, bErr := fetchSource("PACKAGE BODY"); bErr == nil && bodyDDL != "" {
+						return srcDDL + "\n/\n\n" + bodyDDL, nil
+					}
+				}
+				return srcDDL, nil
+			}
+		}
+		if metaErr != nil {
+			return "", metaErr
+		}
+		return "", fmt.Errorf("definition not found")
+	}
+
+	oraType := resolveOracleMetadataObjectType(objType)
+	if oraType == "" {
+		var lookupQuery string
+		if targetSchema != "" {
+			lookupQuery = fmt.Sprintf(
+				`SELECT OBJECT_TYPE FROM ALL_OBJECTS WHERE OWNER = '%s' AND OBJECT_NAME = '%s' AND OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'TYPE') ORDER BY CASE OBJECT_TYPE WHEN 'PACKAGE' THEN 1 WHEN 'PROCEDURE' THEN 2 WHEN 'FUNCTION' THEN 3 WHEN 'TYPE' THEN 4 ELSE 5 END`,
+				escapeOracleLiteral(targetSchema), escapeOracleLiteral(objName),
+			)
+		} else {
+			lookupQuery = fmt.Sprintf(
+				`SELECT OBJECT_TYPE FROM USER_OBJECTS WHERE OBJECT_NAME = '%s' AND OBJECT_TYPE IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'TYPE') ORDER BY CASE OBJECT_TYPE WHEN 'PACKAGE' THEN 1 WHEN 'PROCEDURE' THEN 2 WHEN 'FUNCTION' THEN 3 WHEN 'TYPE' THEN 4 ELSE 5 END`,
+				escapeOracleLiteral(objName),
+			)
+		}
+		if resolved, lErr := execSingleCell(lookupQuery, 0); lErr == nil && resolved != "" {
+			oraType = strings.ToUpper(strings.TrimSpace(resolved))
+		}
+	}
+
+	if oraType == "" {
+		var lastErr error
+		for _, candidate := range []string{"PACKAGE", "PROCEDURE", "FUNCTION", "TYPE"} {
+			ddl, err := fetchOneType(candidate)
+			if err == nil && ddl != "" {
+				return ddl, nil
+			}
+			lastErr = err
+		}
+		return "", fmt.Errorf("failed to fetch Oracle DDL for %s %s: %w", objType, targetLabel, lastErr)
+	}
+
+	ddl, err := fetchOneType(oraType)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch Oracle DDL for %s %s: %w", oraType, targetLabel, err)
+	}
+	return ddl, nil
 }

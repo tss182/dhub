@@ -1,8 +1,10 @@
 package oracle
 
 import (
+	"context"
 	"database/sql"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"dhub/internal/driver"
@@ -127,5 +129,88 @@ func TestGenerateOracleDDL(t *testing.T) {
 	}
 	if !strings.Contains(ddl, `CREATE UNIQUE INDEX "IDX_EMAIL" ON "HR"."EMPLOYEES" ("EMAIL");`) {
 		t.Fatalf("missing unique index in DDL: %s", ddl)
+	}
+}
+
+func TestTrackAndCancelExecution(t *testing.T) {
+	drv := &OracleDriver{}
+
+	// 1. TrackExecution registers and untrack removes.
+	untrackManual := drv.TrackExecution("exec-manual", "tab-1")
+	drv.execMu.Lock()
+	_, exists := drv.activeExecs["exec-manual"]
+	drv.execMu.Unlock()
+	if !exists {
+		t.Fatalf("expected exec-manual to be registered in activeExecs")
+	}
+	// Manual tracking has no cancel func, so CancelExecution returns false, nil to let caller cancel ctx.
+	handled, err := drv.CancelExecution("exec-manual")
+	if err != nil || handled {
+		t.Fatalf("expected (false, nil) for manual TrackExecution without cancelFn, got (%v, %v)", handled, err)
+	}
+	untrackManual()
+	drv.execMu.Lock()
+	_, exists = drv.activeExecs["exec-manual"]
+	drv.execMu.Unlock()
+	if exists {
+		t.Fatalf("expected exec-manual to be removed after untrack")
+	}
+
+	// 2. registerExecution with cancelFn invokes cancel exactly once and cleans up.
+	var cancelCount atomic.Int32
+	_, cancelFn := context.WithCancel(context.Background())
+	wrappedCancel := func() {
+		cancelCount.Add(1)
+		cancelFn()
+	}
+
+	untrack := drv.registerExecution("exec-1", "tab-2", 0, 0, wrappedCancel)
+	handled, err = drv.CancelExecution("exec-1")
+	if err != nil || !handled {
+		t.Fatalf("expected (true, nil), got (%v, %v)", handled, err)
+	}
+	// Second cancel must not invoke cancelFn again.
+	handled2, err2 := drv.CancelExecution("exec-1")
+	if err2 != nil || !handled2 {
+		t.Fatalf("expected (true, nil) on second cancel, got (%v, %v)", handled2, err2)
+	}
+	if got := cancelCount.Load(); got != 1 {
+		t.Fatalf("expected cancelFn to be called once, got %d", got)
+	}
+	untrack()
+	untrack() // idempotent
+
+	drv.execMu.Lock()
+	_, exists = drv.activeExecs["exec-1"]
+	drv.execMu.Unlock()
+	if exists {
+		t.Fatalf("expected exec-1 to be removed after untrack")
+	}
+
+	// 3. Unknown execution ID returns (false, nil).
+	handled, err = drv.CancelExecution("does-not-exist")
+	if err != nil || handled {
+		t.Fatalf("expected (false, nil) for unknown execution, got (%v, %v)", handled, err)
+	}
+}
+
+func TestOracleDriverSeparateMetadataAndTabPools(t *testing.T) {
+	drv, err := NewOracleDriverWithOptions("oracle://user:pass@localhost:1521/ORCL", "ORCL", false)
+	if err != nil {
+		t.Fatalf("NewOracleDriverWithOptions error: %v", err)
+	}
+	defer drv.Close()
+
+	if drv.db == nil || drv.tabDB == nil {
+		t.Fatalf("expected both db and tabDB pools to be initialized")
+	}
+	if drv.db == drv.tabDB {
+		t.Fatalf("expected metadata db and tabDB to be separate *sql.DB pools")
+	}
+	if got := drv.db.Stats().MaxOpenConnections; got < 10 {
+		t.Fatalf("expected metadata pool MaxOpenConnections >= 10, got %d", got)
+	}
+	if got := drv.tabDB.Stats().MaxOpenConnections; got < 32 {
+		t.Fatalf("expected tabDB pool MaxOpenConnections >= 32, got %d", got)
 	}
 }

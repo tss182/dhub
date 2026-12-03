@@ -262,6 +262,64 @@ function formatPgDefaultExpr(val: string): string {
   return `'${trimmed.replace(/'/g, "''")}'`;
 }
 
+function formatMssqlDefaultExpr(val: string): string {
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  const upper = trimmed.toUpperCase();
+  const tsqlFuncs = new Set([
+    'GETDATE()',
+    'GETUTCDATE()',
+    'SYSDATETIME()',
+    'SYSUTCDATETIME()',
+    'SYSDATETIMEOFFSET()',
+    'NEWID()',
+    'NEWSEQUENTIALID()',
+    'CURRENT_TIMESTAMP',
+  ]);
+  if (
+    tsqlFuncs.has(upper) ||
+    upper === 'NULL' ||
+    !isNaN(Number(trimmed)) ||
+    trimmed.startsWith('(') ||
+    /^[A-Za-z_][\w.]*\s*\(.*\)$/.test(trimmed) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith("N'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed;
+  }
+  return `N'${trimmed.replace(/'/g, "''")}'`;
+}
+
+function buildMssqlExtendedPropStmt(
+  action: 'add' | 'update' | 'drop',
+  schema: string,
+  table: string,
+  value: string,
+  column?: string
+): string {
+  const esc = (s: string) => s.replace(/'/g, "''");
+  const proc =
+    action === 'add'
+      ? 'sys.sp_addextendedproperty'
+      : action === 'update'
+      ? 'sys.sp_updateextendedproperty'
+      : 'sys.sp_dropextendedproperty';
+  const parts: string[] = [`@name=N'MS_Description'`];
+  if (action !== 'drop') {
+    parts.push(`@value=N'${esc(value)}'`);
+  }
+  parts.push(
+    `@level0type=N'SCHEMA'`,
+    `@level0name=N'${esc(schema || 'dbo')}'`,
+    `@level1type=N'TABLE'`,
+    `@level1name=N'${esc(table)}'`
+  );
+  if (column) {
+    parts.push(`@level2type=N'COLUMN'`, `@level2name=N'${esc(column)}'`);
+  }
+  return `EXEC ${proc} ${parts.join(', ')};`;
+}
+
 const SQLITE_TYPE_GROUPS: TypeGroup[] = [
   {
     group: 'Standard Types',
@@ -728,11 +786,13 @@ export function generateAlterSql({
   tableComment: string;
 }): AlterSqlResult {
   const statements: string[] = [];
+  const mssqlTriggerStatements: string[] = [];
   const rebuildReasons: string[] = [];
   const validationErrors: string[] = [];
   const cleanTable = newTableName.trim() || initialTableName;
   const isMySQL = driver === 'mysql' || driver === 'mariadb';
   const isPostgres = driver === 'postgres';
+  const isMssql = driver === 'mssql';
 
   const dbPrefix = isMySQL && database && database !== 'main' ? `${qMy(database)}.` : '';
   const schemaPrefix = isPostgres && targetSchema ? `"${targetSchema}".` : '';
@@ -1305,18 +1365,35 @@ export function generateAlterSql({
       statements.push(`ALTER TABLE ${tableTarget} RENAME TO "${cleanTable}";`);
     }
   } else if (driver === 'mssql') {
+    const msSchema = (targetSchema || 'dbo').trim();
     const schemaPrefix = targetSchema ? `${qMs(targetSchema)}.` : '';
     const mssqlTarget = `${schemaPrefix}${qMs(initialTableName)}`;
+    let dfVarCounter = 0;
+    const pushDropMssqlDefault = (colName: string) => {
+      dfVarCounter += 1;
+      const dfVar = `@df_${dfVarCounter}`;
+      const escTarget = mssqlTarget.replace(/'/g, "''");
+      const escCol = colName.replace(/'/g, "''");
+      statements.push(
+        `DECLARE ${dfVar} sysname = (SELECT name FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID(N'${escTarget}') AND parent_column_id = COLUMNPROPERTY(OBJECT_ID(N'${escTarget}'), N'${escCol}', 'ColumnId'));`
+      );
+      statements.push(
+        `IF ${dfVar} IS NOT NULL EXEC(N'ALTER TABLE ${escTarget} DROP CONSTRAINT ' + QUOTENAME(${dfVar}));`
+      );
+    };
 
+    // 1. Dropped columns (drop any default constraint first)
     originalColumns.forEach((orig) => {
       const stillExists = validNewCols.some(
         (c) => c.originalName === orig.name || c.name.trim().toLowerCase() === orig.name.toLowerCase()
       );
       if (!stillExists) {
+        pushDropMssqlDefault(orig.name);
         statements.push(`ALTER TABLE ${mssqlTarget} DROP COLUMN ${qMs(orig.name)};`);
       }
     });
 
+    // 2. Added / modified columns
     validNewCols.forEach((col) => {
       const colName = col.name.trim();
       const origMatch = originalColumns.find(
@@ -1328,14 +1405,24 @@ export function generateAlterSql({
 
       if (!origMatch) {
         let defClause = `${qMs(colName)} ${colType} ${nullClause}`;
-        if (col.defaultValue.trim()) defClause += ` DEFAULT ${col.defaultValue.trim()}`;
+        if (col.isAutoIncrement) defClause += ' IDENTITY(1,1)';
+        if (col.defaultValue.trim()) {
+          defClause += ` DEFAULT ${formatMssqlDefaultExpr(col.defaultValue)}`;
+        }
         statements.push(`ALTER TABLE ${mssqlTarget} ADD ${defClause};`);
+        if (col.comment.trim()) {
+          statements.push(
+            buildMssqlExtendedPropStmt('add', msSchema, initialTableName, col.comment.trim(), colName)
+          );
+        }
       } else {
         if (origMatch.name !== colName) {
           const objPath = targetSchema
             ? `${qMs(targetSchema)}.${qMs(initialTableName)}.${qMs(origMatch.name)}`
             : `${qMs(initialTableName)}.${qMs(origMatch.name)}`;
-          statements.push(`EXEC sp_rename '${objPath.replace(/'/g, "''")}', '${colName.replace(/'/g, "''")}', 'COLUMN';`);
+          statements.push(
+            `EXEC sp_rename '${objPath.replace(/'/g, "''")}', '${colName.replace(/'/g, "''")}', 'COLUMN';`
+          );
         }
         const origParsed = parseColumnType(origMatch.dataType);
         const typeChanged =
@@ -1345,25 +1432,226 @@ export function generateAlterSql({
         if (typeChanged || nullChanged) {
           statements.push(`ALTER TABLE ${mssqlTarget} ALTER COLUMN ${qMs(colName)} ${colType} ${nullClause};`);
         }
+
+        const origDef = (origMatch.defaultValue ?? '').trim();
+        const newDef = col.defaultValue.trim();
+        if (origDef !== newDef) {
+          pushDropMssqlDefault(colName);
+          if (newDef) {
+            const dfName = `DF_${cleanTable}_${colName}`;
+            statements.push(
+              `ALTER TABLE ${mssqlTarget} ADD CONSTRAINT ${qMs(dfName)} DEFAULT ${formatMssqlDefaultExpr(newDef)} FOR ${qMs(colName)};`
+            );
+          }
+        }
+
+        const origColComment = (origMatch.comment || '').trim();
+        const newColComment = col.comment.trim();
+        if (origColComment !== newColComment) {
+          if (!origColComment && newColComment) {
+            statements.push(
+              buildMssqlExtendedPropStmt('add', msSchema, initialTableName, newColComment, colName)
+            );
+          } else if (origColComment && newColComment) {
+            statements.push(
+              buildMssqlExtendedPropStmt('update', msSchema, initialTableName, newColComment, colName)
+            );
+          } else if (origColComment && !newColComment) {
+            statements.push(
+              buildMssqlExtendedPropStmt('drop', msSchema, initialTableName, '', colName)
+            );
+          }
+        }
+      }
+    });
+
+    // 3. Primary Key diff
+    const newPkCols = validNewCols.filter((c) => c.isPrimaryKey).map((c) => c.name.trim());
+    const pkChanged =
+      originalPrimaryKeys.length !== newPkCols.length ||
+      originalPrimaryKeys.some((pk, i) => pk !== newPkCols[i]);
+    if (pkChanged) {
+      if (originalPrimaryKeys.length > 0) {
+        const pkIdx = originalIndexes.find((ix) => ix.isPrimary);
+        if (pkIdx?.name) {
+          statements.push(`ALTER TABLE ${mssqlTarget} DROP CONSTRAINT ${qMs(pkIdx.name)};`);
+        } else {
+          dfVarCounter += 1;
+          const pkVar = `@pk_${dfVarCounter}`;
+          const escTarget = mssqlTarget.replace(/'/g, "''");
+          statements.push(
+            `DECLARE ${pkVar} sysname = (SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'${escTarget}') AND type = 'PK');`
+          );
+          statements.push(
+            `IF ${pkVar} IS NOT NULL EXEC(N'ALTER TABLE ${escTarget} DROP CONSTRAINT ' + QUOTENAME(${pkVar}));`
+          );
+        }
+      }
+      if (newPkCols.length > 0) {
+        statements.push(
+          `ALTER TABLE ${mssqlTarget} ADD CONSTRAINT ${qMs(`PK_${cleanTable}`)} PRIMARY KEY (${newPkCols.map(qMs).join(', ')});`
+        );
+      }
+    }
+
+    // 4. Indexes diff
+    originalIndexes.forEach((origIdx) => {
+      if (origIdx.isPrimary) return;
+      const stillExists = indexes.some(
+        (i) => i.originalName === origIdx.name || i.name.trim() === origIdx.name
+      );
+      if (!stillExists && origIdx.name) {
+        statements.push(`DROP INDEX ${qMs(origIdx.name)} ON ${mssqlTarget};`);
       }
     });
 
     indexes.forEach((idx) => {
-      const validCols = idx.columns.filter((c) => c.name.trim() && validNewCols.some((nc) => nc.name.trim() === c.name.trim()));
+      const validCols = idx.columns.filter(
+        (c) => c.name.trim() && validNewCols.some((nc) => nc.name.trim() === c.name.trim())
+      );
       if (validCols.length === 0) return;
-      const origIdxMatch = originalIndexes.find((o) => o.name === idx.originalName || o.name === idx.name.trim());
+      const idxName = idx.name.trim() || `idx_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
+      const origIdxMatch = originalIndexes.find(
+        (o) => !o.isPrimary && (o.name === idx.originalName || o.name === idxName)
+      );
+      const uniqueKw = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
+      const cols = validCols.map((c) => `${qMs(c.name.trim())} ${c.order}`).join(', ');
       if (!origIdxMatch) {
-        const idxName = idx.name.trim() || `idx_${cleanTable}_${validCols.map((c) => c.name.trim()).join('_')}`;
-        const uniqueKw = idx.type === 'UNIQUE' ? 'UNIQUE ' : '';
-        const cols = validCols.map((c) => `${qMs(c.name.trim())} ${c.order}`).join(', ');
         statements.push(`CREATE ${uniqueKw}INDEX ${qMs(idxName)} ON ${mssqlTarget} (${cols});`);
+      } else {
+        const origColsSig = (origIdxMatch.columns || []).join(',');
+        const newColsSig = validCols.map((c) => c.name.trim()).join(',');
+        if (
+          origIdxMatch.name !== idxName ||
+          origColsSig !== newColsSig ||
+          origIdxMatch.isUnique !== (idx.type === 'UNIQUE')
+        ) {
+          statements.push(`DROP INDEX ${qMs(origIdxMatch.name)} ON ${mssqlTarget};`);
+          statements.push(`CREATE ${uniqueKw}INDEX ${qMs(idxName)} ON ${mssqlTarget} (${cols});`);
+        }
       }
     });
 
+    // 5. Check Constraints diff
+    originalCheckConstraints.forEach((origChk) => {
+      const stillExists = checkConstraints.some(
+        (c) => c.originalName === origChk.name || c.name.trim() === origChk.name
+      );
+      if (!stillExists && origChk.name) {
+        statements.push(`ALTER TABLE ${mssqlTarget} DROP CONSTRAINT ${qMs(origChk.name)};`);
+      }
+    });
+
+    checkConstraints.forEach((chk) => {
+      if (!chk.clause.trim()) return;
+      const origMatch = originalCheckConstraints.find(
+        (o) => o.name === chk.originalName || o.name === chk.name.trim()
+      );
+      const namePart = chk.name.trim() ? `CONSTRAINT ${qMs(chk.name.trim())} ` : '';
+      if (!origMatch) {
+        statements.push(`ALTER TABLE ${mssqlTarget} ADD ${namePart}CHECK (${chk.clause.trim()});`);
+      } else if (origMatch.clause.trim() !== chk.clause.trim() || origMatch.name !== chk.name.trim()) {
+        if (origMatch.name) {
+          statements.push(`ALTER TABLE ${mssqlTarget} DROP CONSTRAINT ${qMs(origMatch.name)};`);
+        }
+        statements.push(`ALTER TABLE ${mssqlTarget} ADD ${namePart}CHECK (${chk.clause.trim()});`);
+      }
+    });
+
+    // 6. Foreign Keys diff
+    originalForeignKeys.forEach((origFk) => {
+      const stillExists = foreignKeys.some(
+        (fk) => fk.originalName === origFk.constraintName || fk.name.trim() === origFk.constraintName
+      );
+      if (!stillExists && origFk.constraintName) {
+        statements.push(`ALTER TABLE ${mssqlTarget} DROP CONSTRAINT ${qMs(origFk.constraintName)};`);
+      }
+    });
+
+    foreignKeys.forEach((fk) => {
+      if (!fk.columnName.trim() || !fk.refTable.trim() || !fk.refColumn.trim()) return;
+      const fkName = fk.name.trim() || `fk_${cleanTable}_${fk.columnName.trim()}`;
+      const refTbl = fk.refSchema.trim()
+        ? `${qMs(fk.refSchema.trim())}.${qMs(fk.refTable.trim())}`
+        : `${qMs(fk.refTable.trim())}`;
+      const { cols, refs } = fkColumnLists(fk);
+      const fkClause = `ADD CONSTRAINT ${qMs(fkName)} FOREIGN KEY (${cols.map(qMs).join(', ')}) REFERENCES ${refTbl} (${refs.map(qMs).join(', ')})${
+        fk.onDelete ? ` ON DELETE ${fk.onDelete}` : ''
+      }${fk.onUpdate ? ` ON UPDATE ${fk.onUpdate}` : ''}`;
+
+      const origMatch = originalForeignKeys.find(
+        (o) => o.constraintName === fk.originalName || o.constraintName === fk.name.trim()
+      );
+      if (!origMatch) {
+        statements.push(`ALTER TABLE ${mssqlTarget} ${fkClause};`);
+      } else {
+        const changed =
+          origMatch.constraintName !== fkName ||
+          (origMatch.columns?.length ? origMatch.columns.join(',') : origMatch.columnName) !== cols.join(',') ||
+          origMatch.refTable !== fk.refTable.trim() ||
+          (origMatch.refColumns?.length ? origMatch.refColumns.join(',') : origMatch.refColumn) !== refs.join(',') ||
+          (origMatch.onUpdate || 'NO ACTION').toUpperCase() !== (fk.onUpdate || 'NO ACTION').toUpperCase() ||
+          (origMatch.onDelete || 'NO ACTION').toUpperCase() !== (fk.onDelete || 'NO ACTION').toUpperCase();
+        if (changed) {
+          statements.push(`ALTER TABLE ${mssqlTarget} DROP CONSTRAINT ${qMs(origMatch.constraintName)};`);
+          statements.push(`ALTER TABLE ${mssqlTarget} ${fkClause};`);
+        }
+      }
+    });
+
+    // 7. Table comment diff
+    const origTblComment = (originalTableComment || '').trim();
+    const newTblComment = tableComment.trim();
+    if (origTblComment !== newTblComment) {
+      if (!origTblComment && newTblComment) {
+        statements.push(buildMssqlExtendedPropStmt('add', msSchema, initialTableName, newTblComment));
+      } else if (origTblComment && newTblComment) {
+        statements.push(buildMssqlExtendedPropStmt('update', msSchema, initialTableName, newTblComment));
+      } else if (origTblComment && !newTblComment) {
+        statements.push(buildMssqlExtendedPropStmt('drop', msSchema, initialTableName, ''));
+      }
+    }
+
+    // 8. Table rename
     if (cleanTable !== initialTableName) {
       const oldPath = targetSchema ? `${qMs(targetSchema)}.${qMs(initialTableName)}` : qMs(initialTableName);
       statements.push(`EXEC sp_rename '${oldPath.replace(/'/g, "''")}', '${cleanTable.replace(/'/g, "''")}';`);
     }
+
+    // 9. Triggers diff (DROP TRIGGER can run inside tx; CREATE TRIGGER must be first in its own batch separated by GO)
+    originalTriggers.forEach((origTrg) => {
+      const stillExists = triggers.some(
+        (t) => t.originalName === origTrg.name || t.name.trim() === origTrg.name
+      );
+      if (!stillExists && origTrg.name) {
+        statements.push(`DROP TRIGGER IF EXISTS ${schemaPrefix}${qMs(origTrg.name)};`);
+      }
+    });
+
+    triggers.forEach((trg) => {
+      if (!trg.name.trim() && !trg.statement.trim()) return;
+      const trgName = trg.name.trim() || `trg_${cleanTable}_${trg.event.toLowerCase().replace(/\s+/g, '_')}`;
+      const origMatch = originalTriggers.find(
+        (o) => o.name === trg.originalName || o.name === trg.name.trim()
+      );
+      if (!origMatch) {
+        mssqlTriggerStatements.push(
+          generateTriggerDDL({ driver, database, targetSchema, tableName: cleanTable, trigger: trg })
+        );
+      } else {
+        const changed =
+          origMatch.name !== trgName ||
+          origMatch.timing.toUpperCase() !== trg.timing.toUpperCase() ||
+          origMatch.event.toUpperCase() !== trg.event.toUpperCase() ||
+          origMatch.statement.trim() !== trg.statement.trim();
+        if (changed) {
+          statements.push(`DROP TRIGGER IF EXISTS ${schemaPrefix}${qMs(origMatch.name)};`);
+          mssqlTriggerStatements.push(
+            generateTriggerDDL({ driver, database, targetSchema, tableName: cleanTable, trigger: trg })
+          );
+        }
+      }
+    });
   } else if (driver === 'oracle') {
     const schemaPrefix = targetSchema ? `${qOr(targetSchema)}.` : '';
     const oracleTarget = `${schemaPrefix}${qOr(initialTableName)}`;
@@ -1676,8 +1964,17 @@ export function generateAlterSql({
   }
 
   let sql = '';
-  if (statements.length === 0 && warningLines.length === 0) {
+  if (statements.length === 0 && mssqlTriggerStatements.length === 0 && warningLines.length === 0) {
     sql = `-- No changes detected for table "${initialTableName}"`;
+  } else if (isMssql) {
+    const parts: string[] = [];
+    if (statements.length > 0) {
+      parts.push(`SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n${statements.join('\n')}\nCOMMIT TRANSACTION;`);
+    }
+    if (mssqlTriggerStatements.length > 0) {
+      parts.push(...mssqlTriggerStatements);
+    }
+    sql = [...warningLines, parts.join('\nGO\n')].join('\n');
   } else if (isPostgres && statements.length > 1 && !statements.some((s) => /\bCONCURRENTLY\b/i.test(s))) {
     sql = `BEGIN;\n${statements.join('\n')}\nCOMMIT;`;
   } else {
@@ -1687,7 +1984,7 @@ export function generateAlterSql({
   return { sql, requiresRebuild, rebuildReasons, validationErrors };
 }
 
-function generateCreateTableSql({
+export function generateCreateTableSql({
   driver,
   database,
   targetSchema,
@@ -1955,6 +2252,7 @@ function generateCreateTableSql({
 
     return statements.join('\n\n');
   } else if (driver === 'mssql') {
+    const msSchema = (targetSchema || 'dbo').trim();
     const schemaPrefix = targetSchema ? `${qMs(targetSchema)}.` : '';
     columns.forEach((col) => {
       const cName = col.name.trim();
@@ -1973,14 +2271,7 @@ function generateCreateTableSql({
         colDef += ' NULL';
       }
       if (col.defaultValue.trim()) {
-        const val = col.defaultValue.trim();
-        if (val.toUpperCase() === 'CURRENT_TIMESTAMP' || val.toUpperCase() === 'NULL' || !isNaN(Number(val))) {
-          colDef += ` DEFAULT ${val}`;
-        } else if (val.startsWith("'") && val.endsWith("'")) {
-          colDef += ` DEFAULT ${val}`;
-        } else {
-          colDef += ` DEFAULT '${val}'`;
-        }
+        colDef += ` DEFAULT ${formatMssqlDefaultExpr(col.defaultValue)}`;
       }
       lines.push(colDef);
     });
@@ -1989,8 +2280,37 @@ function generateCreateTableSql({
       lines.push(`  PRIMARY KEY (${pkCols.map((c) => qMs(c.name.trim())).join(', ')})`);
     }
 
+    checkConstraints.forEach((chk) => {
+      if (!chk.clause.trim()) return;
+      const namePart = chk.name.trim() ? `CONSTRAINT ${qMs(chk.name.trim())} ` : '';
+      lines.push(`  ${namePart}CHECK (${chk.clause.trim()})`);
+    });
+
+    foreignKeys.forEach((fk) => {
+      if (!fk.columnName.trim() || !fk.refTable.trim() || !fk.refColumn.trim()) return;
+      const fkName = fk.name.trim() || `fk_${cleanTable}_${fk.columnName.trim()}`;
+      const refTbl = fk.refSchema.trim()
+        ? `${qMs(fk.refSchema.trim())}.${qMs(fk.refTable.trim())}`
+        : `${qMs(fk.refTable.trim())}`;
+      const { cols, refs } = fkColumnLists(fk);
+      let fkDef = `  CONSTRAINT ${qMs(fkName)} FOREIGN KEY (${cols.map(qMs).join(', ')}) REFERENCES ${refTbl} (${refs.map(qMs).join(', ')})`;
+      if (fk.onDelete) fkDef += ` ON DELETE ${fk.onDelete}`;
+      if (fk.onUpdate) fkDef += ` ON UPDATE ${fk.onUpdate}`;
+      lines.push(fkDef);
+    });
+
     const statements: string[] = [];
     statements.push(`CREATE TABLE ${schemaPrefix}${qMs(cleanTable)} (\n${lines.join(',\n')}\n);`);
+
+    if (tableComment.trim()) {
+      statements.push(buildMssqlExtendedPropStmt('add', msSchema, cleanTable, tableComment.trim()));
+    }
+
+    columns.forEach((col) => {
+      if (col.name.trim() && col.comment.trim()) {
+        statements.push(buildMssqlExtendedPropStmt('add', msSchema, cleanTable, col.comment.trim(), col.name.trim()));
+      }
+    });
 
     indexes.forEach((idx) => {
       const validCols = idx.columns.filter((c) => c.name.trim() && validColNames.includes(c.name.trim()));
@@ -2010,6 +2330,16 @@ function generateCreateTableSql({
 
       statements.push(`CREATE ${isUnique}INDEX ${qMs(idxName)} ON ${schemaPrefix}${qMs(cleanTable)} (${colParts});`);
     });
+
+    const triggerStatements: string[] = [];
+    triggers.forEach((trg) => {
+      if (!trg.name.trim() && !trg.statement.trim()) return;
+      triggerStatements.push(generateTriggerDDL({ driver, database, targetSchema, tableName: cleanTable, trigger: trg }));
+    });
+
+    if (triggerStatements.length > 0) {
+      return [statements.join('\n\n'), ...triggerStatements].join('\nGO\n\n');
+    }
 
     return statements.join('\n\n');
   } else if (driver === 'oracle') {

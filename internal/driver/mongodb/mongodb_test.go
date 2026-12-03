@@ -35,23 +35,35 @@ func TestStripCollectionAndFieldQuotes(t *testing.T) {
 }
 
 func TestParseWhereClause(t *testing.T) {
-	w1 := parseWhereClause("name = 'Alice'")
+	w1, err := parseWhereClause("name = 'Alice'")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if w1["name"] != "Alice" {
 		t.Errorf("expected Alice, got %v", w1["name"])
 	}
 
-	w2 := parseWhereClause("age = 25")
+	w2, err := parseWhereClause("age = 25")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if w2["age"] != int64(25) {
 		t.Errorf("expected 25, got %v", w2["age"])
 	}
 
-	w3 := parseWhereClause(`{"status": "active"}`)
+	w3, err := parseWhereClause(`{"status": "active"}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if w3["status"] != "active" {
 		t.Errorf("expected active, got %v", w3["status"])
 	}
 
 	// OR / IN / IS NOT NULL / BETWEEN
-	w4 := parseWhereClause("status IN ('active', 'pending') AND deleted_at IS NULL")
+	w4, err := parseWhereClause("status IN ('active', 'pending') AND deleted_at IS NULL")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if _, ok := w4["status"].(bson.M); !ok {
 		t.Fatalf("expected bson.M for IN clause, got %T", w4["status"])
 	}
@@ -59,12 +71,18 @@ func TestParseWhereClause(t *testing.T) {
 		t.Errorf("expected deleted_at key in parsed filter")
 	}
 
-	w5 := parseWhereClause("(role = 'admin' OR role = 'owner')")
+	w5, err := parseWhereClause("(role = 'admin' OR role = 'owner')")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if _, ok := w5["$or"]; !ok {
 		t.Errorf("expected $or branch, got %v", w5)
 	}
 
-	w6 := parseWhereClause("score BETWEEN 10 AND 50")
+	w6, err := parseWhereClause("score BETWEEN 10 AND 50")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if cond, ok := w6["score"].(bson.M); !ok || cond["$gte"] != int64(10) || cond["$lte"] != int64(50) {
 		t.Errorf("unexpected BETWEEN filter: %v", w6)
 	}
@@ -425,5 +443,50 @@ func TestAggregateLimitPlusOneHasMore(t *testing.T) {
 	}
 	if len(docs) != 2 || hasMore {
 		t.Errorf("got len=%d hasMore=%v; want len=2 hasMore=false", len(docs), hasMore)
+	}
+}
+
+func TestParseWhereClause_NeverFailsOpen(t *testing.T) {
+	malformed := []string{
+		"{ bad",
+		`{ "role": "admin"`,
+		`{ "role": }`,
+		"status ===",
+		"a = 1 OR",
+		"a = 1 AND",
+		"???",
+		"(role = 'admin'",
+		"role = 'admin')",
+		"status IN ('a', 'b'",
+		"score BETWEEN 10",
+		"name IS",
+		"= 'Alice'",
+		"a = 1 b = 2",
+	}
+	for _, expr := range malformed {
+		filter, err := parseWhereClause(expr)
+		if err == nil {
+			t.Errorf("parseWhereClause(%q) unexpectedly succeeded with %v; want error", expr, filter)
+		}
+	}
+}
+
+func TestSplitMongoShellStatements_Comments(t *testing.T) {
+	// Standard JS // and /* */ comments
+	stmts1 := splitMongoShellStatements("// header comment\n/* block\n   comment */\nshow collections;\n")
+	if len(stmts1) != 1 || stmts1[0] != "show collections" {
+		t.Fatalf("unexpected statements for JS comments: %#v", stmts1)
+	}
+
+	// Legacy SQL-style -- comments from older saved consoles
+	stmts2 := splitMongoShellStatements("-- MongoDB Query Console\n  -- indented comment\n--\nshow collections;\n")
+	if len(stmts2) != 1 || stmts2[0] != "show collections" {
+		t.Fatalf("unexpected statements for legacy -- comments: %#v", stmts2)
+	}
+
+	// Ensure -- inside strings or JS decrement --x is not treated as comment
+	stmts3 := splitMongoShellStatements("db.items.find({ note: \"-- not a comment\" });\n")
+	if len(stmts3) != 1 || !strings.Contains(stmts3[0], "-- not a comment") {
+		t.Fatalf("string with -- was corrupted: %#v", stmts3)
 	}
 }
