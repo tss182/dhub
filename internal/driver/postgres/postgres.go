@@ -1102,9 +1102,13 @@ func setSchemaSearchPath(ctx context.Context, conn *sql.Conn, schema string) err
 		_, execErr := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s, public`, quoteIdent(schema)))
 		return execErr
 	}
+	_, err := conn.ExecContext(ctx, buildSearchPathSQL(curPath, schema))
+	return err
+}
+
+func buildSearchPathSQL(curPath, schema string) string {
 	qSchema := quoteIdent(schema)
-	var parts []string
-	parts = append(parts, qSchema)
+	parts := []string{qSchema}
 	for _, raw := range strings.Split(curPath, ",") {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.EqualFold(trimmed, schema) || strings.EqualFold(trimmed, qSchema) {
@@ -1112,8 +1116,7 @@ func setSchemaSearchPath(ctx context.Context, conn *sql.Conn, schema string) err
 		}
 		parts = append(parts, trimmed)
 	}
-	_, err := conn.ExecContext(ctx, fmt.Sprintf(`SET search_path TO %s`, strings.Join(parts, ", ")))
-	return err
+	return fmt.Sprintf(`SET search_path TO %s`, strings.Join(parts, ", "))
 }
 
 func (p *PostgresDriver) BeginTx(ctx context.Context, database string) (*sql.Tx, error) {

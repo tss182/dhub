@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,10 @@ type OracleDriver struct {
 
 	tabSessOnce sync.Once
 	tabSess     *driver.TabSessionManager
+
+	serverMajorMu   sync.Mutex
+	serverMajorDone bool
+	serverMajor     int
 }
 
 func (o *OracleDriver) tabSessionMgr() *driver.TabSessionManager {
@@ -301,6 +307,7 @@ func (o *OracleDriver) GetTableStructure(ctx context.Context, database, schema, 
 			c.DATA_TYPE,
 			c.DATA_LENGTH,
 			c.CHAR_LENGTH,
+			c.CHAR_USED,
 			c.DATA_PRECISION,
 			c.DATA_SCALE,
 			c.NULLABLE,
@@ -323,6 +330,7 @@ func (o *OracleDriver) GetTableStructure(ctx context.Context, database, schema, 
 				c.DATA_TYPE,
 				c.DATA_LENGTH,
 				c.CHAR_LENGTH,
+				c.CHAR_USED,
 				c.DATA_PRECISION,
 				c.DATA_SCALE,
 				c.NULLABLE,
@@ -343,20 +351,20 @@ func (o *OracleDriver) GetTableStructure(ctx context.Context, database, schema, 
 	for rows.Next() {
 		var colName, dataType, nullableStr string
 		var dataLen, charLen, numPrec, numScale sql.NullInt64
-		var colDef, identityStr, comment sql.NullString
+		var charUsed, colDef, identityStr, comment sql.NullString
 
 		if hasIdentityCol {
-			if err := rows.Scan(&colName, &dataType, &dataLen, &charLen, &numPrec, &numScale, &nullableStr, &colDef, &identityStr, &comment); err != nil {
+			if err := rows.Scan(&colName, &dataType, &dataLen, &charLen, &charUsed, &numPrec, &numScale, &nullableStr, &colDef, &identityStr, &comment); err != nil {
 				continue
 			}
 		} else {
-			if err := rows.Scan(&colName, &dataType, &dataLen, &charLen, &numPrec, &numScale, &nullableStr, &colDef, &comment); err != nil {
+			if err := rows.Scan(&colName, &dataType, &dataLen, &charLen, &charUsed, &numPrec, &numScale, &nullableStr, &colDef, &comment); err != nil {
 				continue
 			}
 		}
 
 		rawType := strings.ToLower(dataType)
-		fullType := formatOracleType(dataType, dataLen, charLen, numPrec, numScale)
+		fullType := formatOracleTypeWithCharUsed(dataType, dataLen, charLen, charUsed, numPrec, numScale)
 
 		isNullable := strings.EqualFold(nullableStr, "Y")
 		isAutoIncr := identityStr.Valid && strings.EqualFold(identityStr.String, "YES")
@@ -519,14 +527,23 @@ func (o *OracleDriver) GetTableStructure(ctx context.Context, database, schema, 
 }
 
 func formatOracleType(dataType string, dataLen, charLen, numPrec, numScale sql.NullInt64) string {
+	return formatOracleTypeWithCharUsed(dataType, dataLen, charLen, sql.NullString{}, numPrec, numScale)
+}
+
+func formatOracleTypeWithCharUsed(dataType string, dataLen, charLen sql.NullInt64, charUsed sql.NullString, numPrec, numScale sql.NullInt64) string {
 	upper := strings.ToUpper(dataType)
 	switch upper {
 	case "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR":
-		if charLen.Valid && charLen.Int64 > 0 {
-			return fmt.Sprintf("%s(%d)", upper, charLen.Int64)
+		if charUsed.Valid && strings.EqualFold(strings.TrimSpace(charUsed.String), "C") {
+			if charLen.Valid && charLen.Int64 > 0 {
+				return fmt.Sprintf("%s(%d CHAR)", upper, charLen.Int64)
+			}
 		}
 		if dataLen.Valid && dataLen.Int64 > 0 {
 			return fmt.Sprintf("%s(%d)", upper, dataLen.Int64)
+		}
+		if charLen.Valid && charLen.Int64 > 0 {
+			return fmt.Sprintf("%s(%d)", upper, charLen.Int64)
 		}
 	case "RAW":
 		if dataLen.Valid && dataLen.Int64 > 0 {
@@ -538,6 +555,9 @@ func formatOracleType(dataType string, dataLen, charLen, numPrec, numScale sql.N
 				return fmt.Sprintf("NUMBER(%d,%d)", numPrec.Int64, numScale.Int64)
 			}
 			return fmt.Sprintf("NUMBER(%d)", numPrec.Int64)
+		}
+		if numScale.Valid && numScale.Int64 != 0 {
+			return fmt.Sprintf("NUMBER(*,%d)", numScale.Int64)
 		}
 	case "FLOAT":
 		if numPrec.Valid && numPrec.Int64 != 126 {
@@ -654,6 +674,119 @@ func generateOracleDDL(schema, table string, s *driver.TableStructure) string {
 	return sb.String()
 }
 
+func setConnSchema(ctx context.Context, conn *sql.Conn, schema string, restore bool) (func(), error) {
+	if schema == "" || schema == "main" {
+		return nil, nil
+	}
+	var prevSchema string
+	if restore {
+		_ = conn.QueryRowContext(ctx, `SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL`).Scan(&prevSchema)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER SESSION SET CURRENT_SCHEMA = %s`, quoteIdent(schema))); err != nil {
+		return nil, fmt.Errorf("failed to set CURRENT_SCHEMA to %q: %w", schema, err)
+	}
+	if restore && prevSchema != "" && !strings.EqualFold(prevSchema, schema) {
+		return func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = conn.ExecContext(rctx, fmt.Sprintf(`ALTER SESSION SET CURRENT_SCHEMA = %s`, quoteIdent(prevSchema)))
+		}, nil
+	}
+	return nil, nil
+}
+
+var oracleFetchOffsetSuffixRe = regexp.MustCompile(`(?is)(?:\s+OFFSET\s+(\d+)\s+ROWS?)?\s+FETCH\s+(?:NEXT|FIRST)\s+(\d+)\s+ROWS?\s+ONLY\s*;?\s*$`)
+
+// wrapOracle11gPaging wraps inner in Oracle 11g-compatible ROWNUM pagination.
+func wrapOracle11gPaging(inner string, offset, maxRows int) string {
+	if offset < 0 {
+		offset = 0
+	}
+	return fmt.Sprintf(
+		"SELECT * FROM (SELECT dhub_q.*, ROWNUM AS dhub_rn FROM (%s) dhub_q WHERE ROWNUM <= %d) WHERE dhub_rn > %d",
+		inner, offset+maxRows, offset,
+	)
+}
+
+// rewriteOracle11gPaging rewrites Oracle 12c+ OFFSET/FETCH queries (including dhub_page wrappers)
+// into Oracle 11g ROWNUM pagination so 11g servers do not fail with ORA-00933.
+func rewriteOracle11gPaging(query string) (string, bool) {
+	trimmed := strings.TrimSpace(query)
+	loc := oracleFetchOffsetSuffixRe.FindStringSubmatchIndex(trimmed)
+	if loc == nil {
+		return query, false
+	}
+	offset := 0
+	if loc[2] >= 0 && loc[3] > loc[2] {
+		n, err := strconv.Atoi(trimmed[loc[2]:loc[3]])
+		if err != nil {
+			return query, false
+		}
+		offset = n
+	}
+	maxRows, err := strconv.Atoi(trimmed[loc[4]:loc[5]])
+	if err != nil || maxRows <= 0 {
+		return query, false
+	}
+
+	base := strings.TrimSpace(trimmed[:loc[0]])
+	inner := base
+	upperBase := strings.ToUpper(base)
+	const prefix = "SELECT * FROM ("
+	const suffix = ") DHUB_PAGE"
+	if strings.HasPrefix(upperBase, prefix) && strings.HasSuffix(upperBase, suffix) {
+		inner = strings.TrimSpace(base[len(prefix) : len(base)-len(suffix)])
+	}
+	if inner == "" {
+		return query, false
+	}
+	return wrapOracle11gPaging(inner, offset, maxRows), true
+}
+
+type oracle11gExecer struct {
+	conn driver.QueryExecer
+}
+
+func (e *oracle11gExecer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if rewritten, ok := rewriteOracle11gPaging(query); ok {
+		query = rewritten
+	}
+	return e.conn.QueryContext(ctx, query, args...)
+}
+
+func (e *oracle11gExecer) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return e.conn.ExecContext(ctx, query, args...)
+}
+
+func (o *OracleDriver) oracleMajorVersion(ctx context.Context) int {
+	o.serverMajorMu.Lock()
+	maj := o.serverMajor
+	done := o.serverMajorDone
+	o.serverMajorMu.Unlock()
+	if maj > 0 || done {
+		return maj
+	}
+	if o.db == nil {
+		return 0
+	}
+	info, err := o.ServerInfo(ctx)
+	if err != nil || info == nil {
+		return 0
+	}
+	o.serverMajorMu.Lock()
+	o.serverMajor = info.Major
+	o.serverMajorDone = true
+	o.serverMajorMu.Unlock()
+	return info.Major
+}
+
+func (o *OracleDriver) execerForConn(ctx context.Context, conn driver.QueryExecer) driver.QueryExecer {
+	if maj := o.oracleMajorVersion(ctx); maj > 0 && maj < 12 {
+		return &oracle11gExecer{conn: conn}
+	}
+	return conn
+}
+
 func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*driver.QueryResult, error) {
 	var conn *sql.Conn
 	var sessionReset bool
@@ -674,10 +807,10 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 		defer conn.Close()
 	}
 
-	if req.Schema != "" && req.Schema != "main" {
-		if _, sErr := conn.ExecContext(ctx, fmt.Sprintf(`ALTER SESSION SET CURRENT_SCHEMA = %s`, quoteIdent(req.Schema))); sErr != nil {
-			return nil, fmt.Errorf("failed to set CURRENT_SCHEMA to %q: %w", req.Schema, sErr)
-		}
+	if restoreSchema, sErr := setConnSchema(ctx, conn, req.Schema, req.TabID == ""); sErr != nil {
+		return nil, sErr
+	} else if restoreSchema != nil {
+		defer restoreSchema()
 	}
 
 	if req.ExecutionID != "" {
@@ -714,6 +847,7 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 	} else if (strings.HasPrefix(trimmedUpper, "EXPLAIN ") || strings.HasPrefix(trimmedUpper, "EXPLAIN\t") || strings.HasPrefix(trimmedUpper, "EXPLAIN\n")) && !strings.HasPrefix(trimmedUpper, "EXPLAIN PLAN") {
 		explainInner = strings.TrimRight(strings.TrimSpace(cleanExplain[len("EXPLAIN"):]), ";")
 	}
+	execer := o.execerForConn(ctx, conn)
 	if explainInner != "" {
 		if _, eErr := conn.ExecContext(ctx, "EXPLAIN PLAN FOR "+explainInner); eErr != nil {
 			return nil, fmt.Errorf("EXPLAIN PLAN failed: %w", eErr)
@@ -721,14 +855,14 @@ func (o *OracleDriver) Execute(ctx context.Context, req driver.QueryRequest) (*d
 		explainReq := req
 		explainReq.SQL = "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())"
 		explainReq.Offset = 0
-		res, err := driver.ExecuteStatementsWithDialect(ctx, conn, explainReq, "oracle")
+		res, err := driver.ExecuteStatementsWithDialect(ctx, execer, explainReq, "oracle")
 		if res != nil && sessionReset {
 			res.SessionReset = true
 		}
 		return res, err
 	}
 
-	res, err := driver.ExecuteStatementsWithDialect(ctx, conn, req, "oracle")
+	res, err := driver.ExecuteStatementsWithDialect(ctx, execer, req, "oracle")
 	if res != nil && sessionReset {
 		res.SessionReset = true
 	}
@@ -785,6 +919,12 @@ func (o *OracleDriver) ServerInfo(ctx context.Context) (*driver.ServerInfo, erro
 	}
 	ver = strings.TrimSpace(ver)
 	maj, min, pat := driver.ParseVersionTriplet(ver)
+	o.serverMajorMu.Lock()
+	if maj > 0 {
+		o.serverMajor = maj
+		o.serverMajorDone = true
+	}
+	o.serverMajorMu.Unlock()
 	return &driver.ServerInfo{
 		Flavor:                   "oracle",
 		Version:                  ver,
@@ -804,10 +944,10 @@ func (o *OracleDriver) StreamQuery(ctx context.Context, req driver.QueryRequest,
 	}
 	defer conn.Close()
 
-	if req.Schema != "" && req.Schema != "main" {
-		if _, sErr := conn.ExecContext(ctx, fmt.Sprintf(`ALTER SESSION SET CURRENT_SCHEMA = %s`, quoteIdent(req.Schema))); sErr != nil {
-			return fmt.Errorf("failed to set CURRENT_SCHEMA to %q: %w", req.Schema, sErr)
-		}
+	if restoreSchema, sErr := setConnSchema(ctx, conn, req.Schema, true); sErr != nil {
+		return sErr
+	} else if restoreSchema != nil {
+		defer restoreSchema()
 	}
 
 	if o.readOnly {
@@ -819,7 +959,7 @@ func (o *OracleDriver) StreamQuery(ctx context.Context, req driver.QueryRequest,
 		}()
 	}
 
-	return driver.StreamQueryWithDialect(ctx, conn, req, "oracle", onRow)
+	return driver.StreamQueryWithDialect(ctx, o.execerForConn(ctx, conn), req, "oracle", onRow)
 }
 
 func (o *OracleDriver) BeginTx(ctx context.Context, database string) (*sql.Tx, error) {

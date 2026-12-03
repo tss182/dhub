@@ -189,3 +189,46 @@ func TestGeneratePostgresDDL_IdentityGeneratedCompositeFKAndGinIndex(t *testing.
 	}
 }
 
+func TestBuildSearchPathSQL(t *testing.T) {
+	cases := []struct {
+		name    string
+		curPath string
+		schema  string
+		want    string
+	}{
+		{
+			name:    "prepends new schema and preserves extensions",
+			curPath: `"$user", public, extensions`,
+			schema:  "analytics",
+			want:    `SET search_path TO "analytics", "$user", public, extensions`,
+		},
+		{
+			name:    "deduplicates unquoted and quoted schema case-insensitively",
+			curPath: `Public, "Analytics", extensions`,
+			schema:  "analytics",
+			want:    `SET search_path TO "analytics", Public, extensions`,
+		},
+		{
+			name:    "escapes quotes in schema name",
+			curPath: `public`,
+			schema:  `my"schema`,
+			want:    `SET search_path TO "my""schema", public`,
+		},
+		{
+			name:    "handles empty current search_path",
+			curPath: "",
+			schema:  "reporting",
+			want:    `SET search_path TO "reporting"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildSearchPathSQL(tc.curPath, tc.schema)
+			if got != tc.want {
+				t.Errorf("buildSearchPathSQL(%q, %q) = %q, want %q", tc.curPath, tc.schema, got, tc.want)
+			}
+		})
+	}
+}
+

@@ -456,7 +456,7 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
       username: '',
       host: '%',
       password: generated,
-      showPassword: true,
+      showPassword: false,
       preset: 'readwrite',
       selectedPrivileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
       dbScope: '*.*',
@@ -563,22 +563,23 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
         alertSuccess(`User '${uname}'@'${host}' created successfully.`, 'User Created');
       } else if (connection.driver === 'postgres') {
-        const safePgUser = uname.replace(/"/g, '""');
+        const pgUser = quoteSqlIdentifier('postgres', uname);
+        const pgSchema = quoteSqlIdentifier('postgres', targetSchema);
         const passClause = createModal.password ? ` PASSWORD '${createModal.password.replace(/'/g, "''")}'` : '';
         const loginClause = createModal.pgCanLogin ? ' LOGIN' : ' NOLOGIN';
         const superClause = createModal.pgSuperuser ? ' SUPERUSER' : ' NOSUPERUSER';
         const dbClause = createModal.pgCreateDb ? ' CREATEDB' : ' NOCREATEDB';
         const roleClause = createModal.pgCreateRole ? ' CREATEROLE' : ' NOCREATEROLE';
 
-        const createSql = `CREATE ROLE "${safePgUser}" WITH${loginClause}${superClause}${dbClause}${roleClause}${passClause};`;
+        const createSql = `CREATE ROLE ${pgUser} WITH${loginClause}${superClause}${dbClause}${roleClause}${passClause};`;
         let grantSql = '';
         if (createModal.selectedPrivileges.length > 0 && !createModal.pgSuperuser) {
           const privsStr = createModal.selectedPrivileges.includes('ALL PRIVILEGES')
             ? 'ALL PRIVILEGES'
             : createModal.selectedPrivileges.join(', ');
-          grantSql = ` GRANT USAGE ON SCHEMA "${targetSchema}" TO "${safePgUser}"; GRANT ${privsStr} ON ALL TABLES IN SCHEMA "${targetSchema}" TO "${safePgUser}";`;
+          grantSql = ` GRANT USAGE ON SCHEMA ${pgSchema} TO ${pgUser}; GRANT ${privsStr} ON ALL TABLES IN SCHEMA ${pgSchema} TO ${pgUser};`;
           if (createModal.selectedPrivileges.some((p) => ['INSERT', 'UPDATE', 'ALL PRIVILEGES'].includes(p))) {
-            grantSql += ` GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "${targetSchema}" TO "${safePgUser}";`;
+            grantSql += ` GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${pgSchema} TO ${pgUser};`;
           }
         }
 
@@ -597,15 +598,15 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
         alertSuccess(`Role/User "${uname}" created successfully.`, 'User Created');
       } else if (connection.driver === 'oracle') {
-        const safeUser = uname.replace(/"/g, '""');
+        const orclUser = quoteSqlIdentifier('oracle', uname);
         const safePass = createModal.password.replace(/"/g, '""');
-        const createSql = `CREATE USER "${safeUser}" IDENTIFIED BY "${safePass}"`;
+        const createSql = `CREATE USER ${orclUser} IDENTIFIED BY "${safePass}"`;
         const grantSql =
           createModal.preset === 'admin'
-            ? `GRANT CONNECT, RESOURCE, DBA TO "${safeUser}"`
+            ? `GRANT CONNECT, RESOURCE, DBA TO ${orclUser}`
             : createModal.preset === 'readwrite'
-            ? `GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE TO "${safeUser}"`
-            : `GRANT CREATE SESSION TO "${safeUser}"`;
+            ? `GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE TO ${orclUser}`
+            : `GRANT CREATE SESSION TO ${orclUser}`;
 
         await QueryService.ExecuteQuery({
           executionId: execId,
@@ -631,15 +632,15 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
         alertSuccess(`Oracle user "${uname}" created successfully.`, 'User Created');
       } else if (connection.driver === 'mssql') {
-        const safeUser = uname.replace(/\]/g, ']]');
+        const mssqlUser = quoteSqlIdentifier('mssql', uname);
         const safePass = createModal.password.replace(/'/g, "''");
-        let fullSql = `CREATE LOGIN [${safeUser}] WITH PASSWORD = '${safePass}'; CREATE USER [${safeUser}] FOR LOGIN [${safeUser}];`;
+        let fullSql = `CREATE LOGIN ${mssqlUser} WITH PASSWORD = '${safePass}'; CREATE USER ${mssqlUser} FOR LOGIN ${mssqlUser};`;
         if (createModal.preset === 'admin') {
-          fullSql += ` ALTER SERVER ROLE [sysadmin] ADD MEMBER [${safeUser}];`;
+          fullSql += ` ALTER SERVER ROLE [sysadmin] ADD MEMBER ${mssqlUser};`;
         } else if (createModal.preset === 'readonly') {
-          fullSql += ` ALTER ROLE [db_datareader] ADD MEMBER [${safeUser}];`;
+          fullSql += ` ALTER ROLE [db_datareader] ADD MEMBER ${mssqlUser};`;
         } else {
-          fullSql += ` ALTER ROLE [db_datareader] ADD MEMBER [${safeUser}]; ALTER ROLE [db_datawriter] ADD MEMBER [${safeUser}];`;
+          fullSql += ` ALTER ROLE [db_datareader] ADD MEMBER ${mssqlUser}; ALTER ROLE [db_datawriter] ADD MEMBER ${mssqlUser};`;
         }
         await QueryService.ExecuteQuery({
           executionId: execId,
@@ -653,15 +654,15 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         } as any);
         alertSuccess(`SQL Server login/user [${uname}] created successfully.`, 'User Created');
       } else if (connection.driver === 'clickhouse') {
-        const safeUser = uname.replace(/`/g, '``');
+        const chUser = quoteSqlIdentifier('clickhouse', uname);
         const passClause = createModal.password ? ` IDENTIFIED BY ${quoteMySqlString(createModal.password)}` : '';
-        let fullSql = `CREATE USER IF NOT EXISTS \`${safeUser}\`${passClause};`;
+        let fullSql = `CREATE USER IF NOT EXISTS ${chUser}${passClause};`;
         if (createModal.preset === 'admin') {
-          fullSql += ` GRANT ALL ON *.* TO \`${safeUser}\` WITH GRANT OPTION;`;
+          fullSql += ` GRANT ALL ON *.* TO ${chUser} WITH GRANT OPTION;`;
         } else if (createModal.preset === 'readonly') {
-          fullSql += ` GRANT SELECT ON *.* TO \`${safeUser}\`;`;
+          fullSql += ` GRANT SELECT ON *.* TO ${chUser};`;
         } else {
-          fullSql += ` GRANT SELECT, INSERT, ALTER ON *.* TO \`${safeUser}\`;`;
+          fullSql += ` GRANT SELECT, INSERT, ALTER ON *.* TO ${chUser};`;
         }
         await QueryService.ExecuteQuery({
           executionId: execId,
@@ -863,23 +864,24 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
 
         alertSuccess(`Permissions updated for '${user.username}'@'${host}'.`, 'Permissions Updated');
       } else if (connection.driver === 'postgres') {
-        const safePgUser = user.username.replace(/"/g, '""');
+        const pgUser = quoteSqlIdentifier('postgres', user.username);
+        const pgSchema = quoteSqlIdentifier('postgres', targetSchema);
         const superClause = permissionModal.pgSuperuser ? ' SUPERUSER' : ' NOSUPERUSER';
         const dbClause = permissionModal.pgCreateDb ? ' CREATEDB' : ' NOCREATEDB';
         const roleClause = permissionModal.pgCreateRole ? ' CREATEROLE' : ' NOCREATEROLE';
         const loginClause = permissionModal.pgCanLogin ? ' LOGIN' : ' NOLOGIN';
 
-        let sql = `ALTER ROLE "${safePgUser}" WITH${superClause}${dbClause}${roleClause}${loginClause};`;
+        let sql = `ALTER ROLE ${pgUser} WITH${superClause}${dbClause}${roleClause}${loginClause};`;
 
         if (!permissionModal.pgSuperuser) {
-          sql += ` REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "${targetSchema}" FROM "${safePgUser}"; REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "${targetSchema}" FROM "${safePgUser}";`;
+          sql += ` REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${pgSchema} FROM ${pgUser}; REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${pgSchema} FROM ${pgUser};`;
           if (selectedPrivileges.length > 0) {
             const privsStr = selectedPrivileges.includes('ALL PRIVILEGES')
               ? 'ALL PRIVILEGES'
               : selectedPrivileges.join(', ');
-            sql += ` GRANT USAGE ON SCHEMA "${targetSchema}" TO "${safePgUser}"; GRANT ${privsStr} ON ALL TABLES IN SCHEMA "${targetSchema}" TO "${safePgUser}";`;
+            sql += ` GRANT USAGE ON SCHEMA ${pgSchema} TO ${pgUser}; GRANT ${privsStr} ON ALL TABLES IN SCHEMA ${pgSchema} TO ${pgUser};`;
             if (selectedPrivileges.some((p) => ['INSERT', 'UPDATE', 'ALL PRIVILEGES'].includes(p))) {
-              sql += ` GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "${targetSchema}" TO "${safePgUser}";`;
+              sql += ` GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${pgSchema} TO ${pgUser};`;
             }
           }
         }
@@ -973,17 +975,17 @@ export const UserManager: React.FC<UserManagerProps> = ({ tab, connection }) => 
         const host = user.host || '%';
         sql = `ALTER USER ${quoteMySqlAccount(user.username, host)} IDENTIFIED BY ${quoteMySqlString(password)};`;
       } else if (connection.driver === 'postgres') {
-        const safePgUser = user.username.replace(/"/g, '""');
-        sql = `ALTER ROLE "${safePgUser}" WITH PASSWORD '${password.replace(/'/g, "''")}';`;
+        const pgUser = quoteSqlIdentifier('postgres', user.username);
+        sql = `ALTER ROLE ${pgUser} WITH PASSWORD '${password.replace(/'/g, "''")}';`;
       } else if (connection.driver === 'mssql') {
-        const safeUser = user.username.replace(/\]/g, ']]');
-        sql = `ALTER LOGIN [${safeUser}] WITH PASSWORD = '${password.replace(/'/g, "''")}';`;
+        const mssqlUser = quoteSqlIdentifier('mssql', user.username);
+        sql = `ALTER LOGIN ${mssqlUser} WITH PASSWORD = '${password.replace(/'/g, "''")}';`;
       } else if (connection.driver === 'clickhouse') {
-        const safeUser = user.username.replace(/`/g, '``');
-        sql = `ALTER USER \`${safeUser}\` IDENTIFIED BY ${quoteMySqlString(password)};`;
+        const chUser = quoteSqlIdentifier('clickhouse', user.username);
+        sql = `ALTER USER ${chUser} IDENTIFIED BY ${quoteMySqlString(password)};`;
       } else if (connection.driver === 'oracle') {
-        const safeUser = user.username.replace(/"/g, '""');
-        sql = `ALTER USER "${safeUser}" IDENTIFIED BY "${password.replace(/"/g, '""')}"`;
+        const orclUser = quoteSqlIdentifier('oracle', user.username);
+        sql = `ALTER USER ${orclUser} IDENTIFIED BY "${password.replace(/"/g, '""')}"`;
       } else if (connection.driver === 'redis') {
         sql = `ACL SETUSER ${user.username} >${password}`;
       }

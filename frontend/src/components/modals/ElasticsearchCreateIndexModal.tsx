@@ -59,6 +59,8 @@ export const ES_FIELD_TYPES: ESFieldType[] = [
 
 export type VectorSimilarity = 'cosine' | 'dot_product' | 'l2_norm' | 'max_inner_product';
 export type VectorIndexType = 'hnsw' | 'int8_hnsw' | 'int4_hnsw' | 'bbq_hnsw' | 'flat';
+export type OpenSearchSpaceType = 'cosinesimil' | 'l2' | 'innerproduct' | 'linf';
+export type OpenSearchEngine = 'nmslib' | 'faiss' | 'lucene';
 
 interface FieldDraft {
   id: string;
@@ -72,6 +74,8 @@ interface FieldDraft {
   vecIndexType: VectorIndexType;
   hnswM: string;
   hnswEfConstruction: string;
+  openSearchSpaceType: OpenSearchSpaceType;
+  openSearchEngine: OpenSearchEngine;
 }
 
 interface ElasticsearchCreateIndexModalProps {
@@ -109,6 +113,7 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
   const [maxResultWindow, setMaxResultWindow] = useState('10000');
   const [dynamicMode, setDynamicMode] = useState<'true' | 'false' | 'strict' | 'runtime'>('true');
   const [initialAlias, setInitialAlias] = useState('');
+  const [isOpenSearch, setIsOpenSearch] = useState(false);
 
   const [fields, setFields] = useState<FieldDraft[]>([
     {
@@ -123,6 +128,8 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
       vecIndexType: 'hnsw',
       hnswM: '16',
       hnswEfConstruction: '100',
+      openSearchSpaceType: 'cosinesimil',
+      openSearchEngine: 'nmslib',
     },
     {
       id: 'fld-2',
@@ -136,6 +143,8 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
       vecIndexType: 'hnsw',
       hnswM: '16',
       hnswEfConstruction: '100',
+      openSearchSpaceType: 'cosinesimil',
+      openSearchEngine: 'nmslib',
     },
   ]);
 
@@ -152,6 +161,7 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
     setMaxResultWindow('10000');
     setDynamicMode('true');
     setInitialAlias('');
+    setIsOpenSearch(false);
     setShowAnalysis(false);
     setAnalysisJson('');
     setIsSubmitting(false);
@@ -190,6 +200,9 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
         settings.analysis = JSON.parse(analysisJson.trim());
       } catch {}
     }
+    if (isOpenSearch && fields.some((f) => f.name.trim() && f.type === 'knn_vector')) {
+      settings['index.knn'] = true;
+    }
 
     const properties: Record<string, any> = {};
     fields.forEach((f) => {
@@ -207,7 +220,7 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
         const d = Number(f.dims);
         prop.dims = Number.isFinite(d) && d > 0 ? Math.floor(d) : 1536;
         prop.index = f.vecIndex;
-        if (f.vecIndex) {
+        if (f.vecIndex && !isOpenSearch) {
           prop.similarity = f.similarity;
           if (f.vecIndexType !== 'hnsw' || f.hnswM.trim() !== '16' || f.hnswEfConstruction.trim() !== '100') {
             const idxOpts: Record<string, any> = { type: f.vecIndexType };
@@ -225,6 +238,24 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
       } else if (f.type === 'knn_vector') {
         const d = Number(f.dims);
         prop.dimension = Number.isFinite(d) && d > 0 ? Math.floor(d) : 1536;
+        if (isOpenSearch) {
+          const parameters: Record<string, number> = {};
+          if (f.hnswEfConstruction.trim() && Number.isFinite(Number(f.hnswEfConstruction))) {
+            parameters.ef_construction = Math.floor(Number(f.hnswEfConstruction));
+          }
+          if (f.hnswM.trim() && Number.isFinite(Number(f.hnswM))) {
+            parameters.m = Math.floor(Number(f.hnswM));
+          }
+          const method: Record<string, any> = {
+            name: 'hnsw',
+            space_type: f.openSearchSpaceType,
+            engine: f.openSearchEngine,
+          };
+          if (Object.keys(parameters).length > 0) {
+            method.parameters = parameters;
+          }
+          prop.method = method;
+        }
       }
       properties[fName] = prop;
     });
@@ -253,6 +284,7 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
     maxResultWindow,
     dynamicMode,
     initialAlias,
+    isOpenSearch,
     fields,
     analysisJson,
   ]);
@@ -274,6 +306,8 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
         vecIndexType: 'hnsw',
         hnswM: '16',
         hnswEfConstruction: '100',
+        openSearchSpaceType: 'cosinesimil',
+        openSearchEngine: 'nmslib',
       },
     ]);
   };
@@ -357,8 +391,19 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
             <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
               <Layers className="h-3.5 w-3.5" />
             </span>
-            <span className="font-semibold text-zinc-100 text-sm">New Elasticsearch Index</span>
+            <span className="font-semibold text-zinc-100 text-sm">
+              {isOpenSearch ? 'New OpenSearch Index' : 'New Elasticsearch Index'}
+            </span>
             {connection?.name && <span className="text-zinc-500 font-mono">— {connection.name}</span>}
+            <label className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#1d1f29] border border-[#2d303d] text-[11px] text-zinc-300 cursor-pointer ml-2">
+              <input
+                type="checkbox"
+                checked={isOpenSearch}
+                onChange={(e) => setIsOpenSearch(e.target.checked)}
+                className="rounded border-[#3b3e4f] bg-[#121318]"
+              />
+              <span>OpenSearch</span>
+            </label>
           </div>
           <button
             type="button"
@@ -615,6 +660,73 @@ export const ElasticsearchCreateIndexModal: React.FC<ElasticsearchCreateIndexMod
                           className="w-full rounded bg-[#121318] border border-[#2d303d] px-2 py-1 text-zinc-200 font-mono text-[11px]"
                         />
                       </div>
+                    </div>
+                  )}
+
+                  {f.type === 'knn_vector' && isOpenSearch && (
+                    <div className="grid grid-cols-4 gap-2 pt-1 border-t border-[#262936]">
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-0.5">Space Type</label>
+                        <select
+                          value={f.openSearchSpaceType}
+                          onChange={(e) =>
+                            handleUpdateField(f.id, { openSearchSpaceType: e.target.value as OpenSearchSpaceType })
+                          }
+                          className="w-full rounded bg-[#121318] border border-[#2d303d] px-2 py-1 text-zinc-200 font-mono text-[11px]"
+                        >
+                          <option value="cosinesimil">cosinesimil</option>
+                          <option value="l2">l2</option>
+                          <option value="innerproduct">innerproduct</option>
+                          <option value="linf">linf</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-0.5">Engine</label>
+                        <select
+                          value={f.openSearchEngine}
+                          onChange={(e) =>
+                            handleUpdateField(f.id, { openSearchEngine: e.target.value as OpenSearchEngine })
+                          }
+                          className="w-full rounded bg-[#121318] border border-[#2d303d] px-2 py-1 text-zinc-200 font-mono text-[11px]"
+                        >
+                          <option value="nmslib">nmslib</option>
+                          <option value="faiss">faiss</option>
+                          <option value="lucene">lucene</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-0.5">HNSW m</label>
+                        <input
+                          type="number"
+                          value={f.hnswM}
+                          onChange={(e) => handleUpdateField(f.id, { hnswM: e.target.value })}
+                          className="w-full rounded bg-[#121318] border border-[#2d303d] px-2 py-1 text-zinc-200 font-mono text-[11px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-zinc-400 mb-0.5">ef_construction</label>
+                        <input
+                          type="number"
+                          value={f.hnswEfConstruction}
+                          onChange={(e) =>
+                            handleUpdateField(f.id, { hnswEfConstruction: e.target.value })
+                          }
+                          className="w-full rounded bg-[#121318] border border-[#2d303d] px-2 py-1 text-zinc-200 font-mono text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {f.type === 'knn_vector' && !isOpenSearch && (
+                    <div className="flex items-center justify-between pt-1 border-t border-[#262936] text-[11px] text-zinc-400">
+                      <span>Enable OpenSearch mode to configure HNSW method parameters.</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsOpenSearch(true)}
+                        className="text-blue-400 hover:text-blue-300 cursor-pointer"
+                      >
+                        Enable OpenSearch
+                      </button>
                     </div>
                   )}
                 </div>

@@ -580,7 +580,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 				}
 				if cfg.IsReadOnly {
 					q := u.Query()
-					q.Set("readonly", "1")
+					q.Set("readonly", "2")
 					u.RawQuery = q.Encode()
 				}
 				tlsCfg, tlsErr := buildHTTPDriverTLSConfig(cfg, u.String(), origHost)
@@ -593,7 +593,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 			if tlsErr != nil {
 				return nil, tlsErr
 			}
-			return clickhouse.NewClickHouseDriverWithTLS(connStr, tlsCfg)
+			return clickhouse.NewClickHouseDriverWithOptions(connStr, tlsCfg, cfg.IsReadOnly)
 		}
 		if port <= 0 {
 			if strings.EqualFold(strings.TrimSpace(cfg.Protocol), "http") {
@@ -644,7 +644,7 @@ func (m *SessionManager) createDriver(cfg store.ConnectionConfig, host string, p
 		q := u.Query()
 		q.Set("dial_timeout", "10s")
 		if cfg.IsReadOnly {
-			q.Set("readonly", "1")
+			q.Set("readonly", "2")
 		}
 
 		var tlsCfg *tls.Config

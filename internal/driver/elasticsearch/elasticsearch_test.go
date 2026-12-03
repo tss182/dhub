@@ -361,3 +361,391 @@ func TestElasticsearchUnsafePathRejected(t *testing.T) {
 	}
 }
 
+func TestParseESFieldValuePreservesLargeInt64(t *testing.T) {
+	objVal := parseESFieldValue(`{"id":9007199254740993,"nested":{"neg":-9007199254740995}}`)
+	objMap, ok := objVal.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any, got %T", objVal)
+	}
+	if num, ok := objMap["id"].(json.Number); !ok || num.String() != "9007199254740993" {
+		t.Fatalf("expected json.Number 9007199254740993, got %T (%v)", objMap["id"], objMap["id"])
+	}
+	rawObj, err := json.Marshal(objVal)
+	if err != nil {
+		t.Fatalf("json.Marshal(objVal): %v", err)
+	}
+	if !strings.Contains(string(rawObj), "9007199254740993") || !strings.Contains(string(rawObj), "-9007199254740995") {
+		t.Fatalf("int64 precision lost after marshal: %s", rawObj)
+	}
+
+	arrVal := parseESFieldValue(`[9007199254740993, 42]`)
+	arrSlice, ok := arrVal.([]any)
+	if !ok || len(arrSlice) != 2 {
+		t.Fatalf("expected []any of len 2, got %T (%v)", arrVal, arrVal)
+	}
+	if num, ok := arrSlice[0].(json.Number); !ok || num.String() != "9007199254740993" {
+		t.Fatalf("expected json.Number 9007199254740993, got %T (%v)", arrSlice[0], arrSlice[0])
+	}
+
+	// Trailing garbage should not be parsed as JSON
+	trailing := `{"a":1} trailing`
+	if got := parseESFieldValue(trailing); got != trailing {
+		t.Fatalf("expected trailing garbage string to remain string, got %T (%v)", got, got)
+	}
+}
+
+func TestElasticsearchApplyChangesMissingDocErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/items/_update/missing-update":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"document_missing_exception","reason":"[missing-update]: document missing"}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/items/_doc/missing-delete-404":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"_index":"items","_id":"missing-delete-404","result":"not_found"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/items/_doc/missing-delete-200":
+			_, _ = w.Write([]byte(`{"_index":"items","_id":"missing-delete-200","result":"not_found"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/items/_bulk":
+			// Elasticsearch returns errors:false when a bulk delete hits a missing doc (status 404, result not_found)
+			_, _ = w.Write([]byte(`{
+				"took": 4,
+				"errors": false,
+				"items": [
+					{"index": {"_id": "1", "status": 201, "result": "created"}},
+					{"delete": {"_id": "missing-bulk", "status": 404, "result": "not_found"}}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver: %v", err)
+	}
+	defer drv.Close()
+	ctx := context.Background()
+
+	// Single-doc update 404
+	if affected, err := drv.ApplyChanges(ctx, "default", "default", "items", []driver.RowChange{
+		{Type: "update", PrimaryKey: map[string]any{"_id": "missing-update"}, Changes: map[string]any{"name": "x"}},
+	}); err == nil || affected != 0 {
+		t.Fatalf("expected error on missing single-doc update, got affected=%d err=%v", affected, err)
+	}
+
+	// Single-doc delete 404
+	if affected, err := drv.ApplyChanges(ctx, "default", "default", "items", []driver.RowChange{
+		{Type: "delete", PrimaryKey: map[string]any{"_id": "missing-delete-404"}},
+	}); err == nil || affected != 0 {
+		t.Fatalf("expected error on missing single-doc delete (404), got affected=%d err=%v", affected, err)
+	}
+
+	// Single-doc delete 200 with result=not_found
+	if affected, err := drv.ApplyChanges(ctx, "default", "default", "items", []driver.RowChange{
+		{Type: "delete", PrimaryKey: map[string]any{"_id": "missing-delete-200"}},
+	}); err == nil || affected != 0 {
+		t.Fatalf("expected error on missing single-doc delete (result=not_found), got affected=%d err=%v", affected, err)
+	}
+
+	// Bulk delete 404 with errors:false
+	affected, err := drv.ApplyChanges(ctx, "default", "default", "items", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"_id": "1", "name": "ok"}},
+		{Type: "delete", PrimaryKey: map[string]any{"_id": "missing-bulk"}},
+	})
+	if err == nil || affected != 1 {
+		t.Fatalf("expected bulk error with affected=1 on missing doc delete, got affected=%d err=%v", affected, err)
+	}
+
+	// Bulk delete with empty _id must error rather than silently skip
+	if _, err := drv.ApplyChanges(ctx, "default", "default", "items", []driver.RowChange{
+		{Type: "insert", Changes: map[string]any{"_id": "1", "name": "ok"}},
+		{Type: "delete", PrimaryKey: map[string]any{}},
+	}); err == nil {
+		t.Fatalf("expected error on bulk delete with empty _id")
+	}
+}
+
+func TestElasticsearchStreamQueryPITAndScrollFallback(t *testing.T) {
+	// 1. Elasticsearch PIT + search_after streaming
+	var pitCreated, pitDeleted bool
+	var searchBodies []map[string]any
+
+	esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/events/_pit":
+			if r.URL.Query().Get("keep_alive") != "2m" {
+				t.Errorf("expected keep_alive=2m, got %q", r.URL.RawQuery)
+			}
+			pitCreated = true
+			_, _ = w.Write([]byte(`{"id":"pit-stream-1"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/_pit":
+			pitDeleted = true
+			_, _ = w.Write([]byte(`{"succeeded":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/_search":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			searchBodies = append(searchBodies, body)
+			if _, hasSA := body["search_after"]; !hasSA {
+				// Return full batch? No, let's test Limit=2 or full page; wait: defaultStreamBatchSize is 1000,
+				// so let's verify search_after is used when 1000 hits are returned OR let's return 1000 hits on page 1 and 1 hit on page 2.
+				hits := make([]map[string]any, 1000)
+				for i := range hits {
+					hits[i] = map[string]any{
+						"_id":     "id-" + string(rune('a'+i%26)),
+						"sort":    []any{i + 1},
+						"_source": map[string]any{"msg": "p1"},
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"hits": map[string]any{"hits": hits},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"hits": map[string]any{
+						"hits": []map[string]any{
+							{"_id": "id-last", "sort": []any{1001}, "_source": map[string]any{"msg": "p2"}},
+						},
+					},
+				})
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/events/_mapping":
+			_, _ = w.Write([]byte(`{"events":{"mappings":{"properties":{"msg":{"type":"text"}}}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer esSrv.Close()
+
+	esDrv, err := NewElasticsearchDriver(esSrv.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver: %v", err)
+	}
+	defer esDrv.Close()
+
+	var streamedCount int
+	var lastRowMsg any
+	err = esDrv.StreamQuery(context.Background(), driver.QueryRequest{
+		SQL: `SELECT msg FROM events`,
+	}, func(cols []driver.ColumnMeta, row []any) error {
+		streamedCount++
+		lastRowMsg = row[0]
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamQuery PIT failed: %v", err)
+	}
+	if !pitCreated || !pitDeleted {
+		t.Fatalf("expected PIT create and delete, got pitCreated=%v pitDeleted=%v", pitCreated, pitDeleted)
+	}
+	if len(searchBodies) != 2 {
+		t.Fatalf("expected 2 PIT search pages, got %d", len(searchBodies))
+	}
+	if _, hasSA := searchBodies[1]["search_after"]; !hasSA {
+		t.Fatalf("expected second page to use search_after, got %+v", searchBodies[1])
+	}
+	if streamedCount != 1001 || lastRowMsg != "p2" {
+		t.Fatalf("expected 1001 streamed rows ending with p2, got count=%d last=%v", streamedCount, lastRowMsg)
+	}
+
+	// 2. Scroll fallback when PIT is unsupported (404 / OpenSearch)
+	var scrollInit, scrollNext, scrollDeleted bool
+	scrollSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/legacy/_pit":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"no handler found for uri [/legacy/_pit]"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/legacy/_search":
+			if r.URL.Query().Get("scroll") != "2m" {
+				t.Errorf("expected scroll=2m, got %q", r.URL.RawQuery)
+			}
+			scrollInit = true
+			hits := make([]map[string]any, 1000)
+			for i := range hits {
+				hits[i] = map[string]any{"_id": "s1", "_source": map[string]any{"v": i}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"_scroll_id": "scroll-abc",
+				"hits":       map[string]any{"hits": hits},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/_search/scroll":
+			scrollNext = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"_scroll_id": "scroll-abc",
+				"hits": map[string]any{
+					"hits": []map[string]any{{"_id": "s2", "_source": map[string]any{"v": 9999}}},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/_search/scroll":
+			scrollDeleted = true
+			_, _ = w.Write([]byte(`{"succeeded":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer scrollSrv.Close()
+
+	scrollDrv, err := NewElasticsearchDriver(scrollSrv.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver scroll: %v", err)
+	}
+	defer scrollDrv.Close()
+
+	scrollCount := 0
+	err = scrollDrv.StreamQuery(context.Background(), driver.QueryRequest{
+		SQL: `SELECT v FROM legacy`,
+	}, func(cols []driver.ColumnMeta, row []any) error {
+		scrollCount++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamQuery scroll fallback failed: %v", err)
+	}
+	if !scrollInit || !scrollNext || !scrollDeleted {
+		t.Fatalf("expected scroll lifecycle, got init=%v next=%v deleted=%v", scrollInit, scrollNext, scrollDeleted)
+	}
+	if scrollCount != 1001 {
+		t.Fatalf("expected 1001 streamed rows via scroll, got %d", scrollCount)
+	}
+}
+
+func TestElasticsearchWhereKeywordSubfieldRewrite(t *testing.T) {
+	var capturedBodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/orders/_mapping":
+			_, _ = w.Write([]byte(`{
+				"orders": {
+					"mappings": {
+						"properties": {
+							"status": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+							"title": {"type": "text"},
+							"region": {"type": "keyword"}
+						}
+					}
+				}
+			}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/orders/_search":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			capturedBodies = append(capturedBodies, body)
+			_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	queries := []string{
+		`SELECT * FROM orders WHERE status = 'shipped'`,
+		`SELECT * FROM orders WHERE status != 'cancelled'`,
+		`SELECT * FROM orders WHERE status IN ('pending', 'shipped')`,
+		`SELECT * FROM orders WHERE status.keyword = 'shipped' AND title = 'hello' AND region = 'us-east'`,
+	}
+	for _, q := range queries {
+		if _, err := drv.Execute(ctx, driver.QueryRequest{SQL: q}); err != nil {
+			t.Fatalf("Execute(%q) failed: %v", q, err)
+		}
+	}
+
+	if len(capturedBodies) != 4 {
+		t.Fatalf("expected 4 search requests, got %d", len(capturedBodies))
+	}
+
+	raw0, _ := json.Marshal(capturedBodies[0]["query"])
+	if !strings.Contains(string(raw0), `"status.keyword":"shipped"`) {
+		t.Fatalf("expected = to rewrite status to status.keyword, got %s", raw0)
+	}
+
+	raw1, _ := json.Marshal(capturedBodies[1]["query"])
+	if !strings.Contains(string(raw1), `"must_not":[{"match":{"status.keyword":"cancelled"}}]`) {
+		t.Fatalf("expected != to rewrite status to status.keyword, got %s", raw1)
+	}
+
+	raw2, _ := json.Marshal(capturedBodies[2]["query"])
+	if !strings.Contains(string(raw2), `"status.keyword":"pending"`) || !strings.Contains(string(raw2), `"status.keyword":"shipped"`) {
+		t.Fatalf("expected IN to rewrite status to status.keyword, got %s", raw2)
+	}
+
+	raw3, _ := json.Marshal(capturedBodies[3]["query"])
+	if strings.Contains(string(raw3), `"status.keyword.keyword"`) {
+		t.Fatalf("must not double-append .keyword: %s", raw3)
+	}
+	if !strings.Contains(string(raw3), `"title":"hello"`) || !strings.Contains(string(raw3), `"region":"us-east"`) {
+		t.Fatalf("expected text-without-keyword and keyword fields to remain unchanged, got %s", raw3)
+	}
+}
+
+func TestElasticsearchMultiIndexConcreteIndexAndApplyChanges(t *testing.T) {
+	var updatePath string
+	var updateBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/logs-alias/_search":
+			_, _ = w.Write([]byte(`{
+				"hits": {
+					"hits": [
+						{"_index": "logs-2026.01", "_id": "d1", "_source": {"msg": "a"}},
+						{"_index": "logs-2026.02", "_id": "d2", "_source": {"msg": "b"}}
+					]
+				}
+			}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/logs-2026.02/_update/d2":
+			updatePath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&updateBody)
+			_, _ = w.Write([]byte(`{"_index":"logs-2026.02","_id":"d2","result":"updated"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewElasticsearchDriver(srv.URL, "", "", nil)
+	if err != nil {
+		t.Fatalf("NewElasticsearchDriver: %v", err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	res, err := drv.Execute(ctx, driver.QueryRequest{SQL: `SELECT * FROM "logs-alias"`})
+	if err != nil {
+		t.Fatalf("Execute alias query failed: %v", err)
+	}
+	if len(res.Columns) < 2 || res.Columns[0].Name != "_id" || res.Columns[1].Name != "_index" {
+		t.Fatalf("expected _index column for multi-index/alias hits, got %+v", res.Columns)
+	}
+	if res.Rows[0][1] != "logs-2026.01" || res.Rows[1][1] != "logs-2026.02" {
+		t.Fatalf("unexpected _index row values: %+v", res.Rows)
+	}
+
+	affected, err := drv.ApplyChanges(ctx, "default", "default", "logs-alias", []driver.RowChange{
+		{
+			Type:       "update",
+			PrimaryKey: map[string]any{"_id": "d2", "_index": "logs-2026.02"},
+			Changes:    map[string]any{"_index": "logs-2026.02", "msg": "updated"},
+		},
+	})
+	if err != nil || affected != 1 {
+		t.Fatalf("ApplyChanges failed: affected=%d err=%v", affected, err)
+	}
+	if updatePath != "/logs-2026.02/_update/d2" {
+		t.Fatalf("expected ApplyChanges to target concrete index, got path %q", updatePath)
+	}
+	if docMap, _ := updateBody["doc"].(map[string]any); docMap["_index"] != nil {
+		t.Fatalf("expected _index to be excluded from _source doc, got %+v", docMap)
+	}
+}
+

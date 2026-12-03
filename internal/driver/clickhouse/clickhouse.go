@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"fmt"
+	"math/big"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -647,6 +649,7 @@ func (c *ClickHouseDriver) Execute(ctx context.Context, req driver.QueryRequest)
 
 	res, execErr := driver.ExecuteStatementsWithDialect(ctx, conn, req, "clickhouse")
 	if res != nil {
+		normalizeClickHouseResult(res)
 		rr := readRows.Load()
 		rb := readBytes.Load()
 		wr := wroteRows.Load()
@@ -697,7 +700,200 @@ func (c *ClickHouseDriver) StreamQuery(ctx context.Context, req driver.QueryRequ
 	}
 	defer conn.Close()
 
-	return driver.StreamQueryWithDialect(ctx, conn, req, "clickhouse", onRow)
+	return driver.StreamQueryWithDialect(ctx, conn, req, "clickhouse", func(cols []driver.ColumnMeta, row []any) error {
+		normalizeClickHouseRow(cols, row)
+		return onRow(cols, row)
+	})
+}
+
+func normalizeClickHouseResult(res *driver.QueryResult) {
+	if res == nil {
+		return
+	}
+	for _, row := range res.Rows {
+		normalizeClickHouseRow(res.Columns, row)
+	}
+	for i := range res.Results {
+		for _, row := range res.Results[i].Rows {
+			normalizeClickHouseRow(res.Results[i].Columns, row)
+		}
+	}
+}
+
+func normalizeClickHouseRow(cols []driver.ColumnMeta, row []any) {
+	for i, v := range row {
+		colType := ""
+		if i < len(cols) {
+			colType = cols[i].DataType
+		}
+		row[i] = normalizeClickHouseValue(v, colType)
+	}
+}
+
+func unwrapCHType(dataType string) string {
+	t := strings.TrimSpace(dataType)
+	for {
+		lower := strings.ToLower(t)
+		switch {
+		case strings.HasPrefix(lower, "lowcardinality(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("LowCardinality(") : len(t)-1])
+		case strings.HasPrefix(lower, "nullable(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("Nullable(") : len(t)-1])
+		default:
+			return t
+		}
+	}
+}
+
+func splitCHTypeArgs(inner string) []string {
+	var args []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				args = append(args, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if start < len(inner) {
+		args = append(args, strings.TrimSpace(inner[start:]))
+	}
+	return args
+}
+
+func stripCHTupleFieldName(arg string) string {
+	arg = strings.TrimSpace(arg)
+	if idx := strings.IndexByte(arg, ' '); idx > 0 {
+		prefix := arg[:idx]
+		if !strings.ContainsAny(prefix, "(),") {
+			return strings.TrimSpace(arg[idx+1:])
+		}
+	}
+	return arg
+}
+
+// normalizeClickHouseValue unwraps multi-level pointers (e.g. LowCardinality(Nullable(T))),
+// trims trailing NUL bytes on FixedString values, and recursively normalizes nested Array, Map,
+// and Tuple elements so *big.Int, time.Time, []byte, and large 64-bit ints serialize cleanly to JSON.
+func normalizeClickHouseValue(v any, dataType string) any {
+	for {
+		if v == nil {
+			return nil
+		}
+		rv := reflect.ValueOf(v)
+		if rv.Kind() != reflect.Ptr {
+			break
+		}
+		if rv.IsNil() {
+			return nil
+		}
+		if rv.Elem().Kind() != reflect.Ptr {
+			if _, isTime := v.(*time.Time); !isTime {
+				if s, ok := v.(fmt.Stringer); ok {
+					return s.String()
+				}
+			}
+		}
+		v = rv.Elem().Interface()
+	}
+
+	unwrappedType := unwrapCHType(dataType)
+	lowerType := strings.ToLower(unwrappedType)
+	isFixedString := strings.HasPrefix(lowerType, "fixedstring")
+
+	const maxSafeJSInt = int64(9007199254740991)
+	const maxSafeJSUint = uint64(9007199254740991)
+
+	switch val := v.(type) {
+	case []byte:
+		s := string(val)
+		if isFixedString {
+			return strings.TrimRight(s, "\x00")
+		}
+		return s
+	case string:
+		if isFixedString {
+			return strings.TrimRight(val, "\x00")
+		}
+		return val
+	case time.Time:
+		if val.Nanosecond() != 0 {
+			return val.Format("2006-01-02 15:04:05.999999999")
+		}
+		if val.Hour() == 0 && val.Minute() == 0 && val.Second() == 0 &&
+			(lowerType == "date" || strings.HasPrefix(lowerType, "date32")) {
+			return val.Format("2006-01-02")
+		}
+		return val.Format("2006-01-02 15:04:05")
+	case int64:
+		if val > maxSafeJSInt || val < -maxSafeJSInt {
+			return fmt.Sprintf("%d", val)
+		}
+		return val
+	case uint64:
+		if val > maxSafeJSUint {
+			return fmt.Sprintf("%d", val)
+		}
+		return val
+	case big.Int:
+		return val.String()
+	case fmt.Stringer:
+		return val.String()
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		var elemType string
+		var tupleArgs []string
+		if strings.HasPrefix(lowerType, "array(") && strings.HasSuffix(unwrappedType, ")") {
+			elemType = unwrappedType[len("Array(") : len(unwrappedType)-1]
+		} else if strings.HasPrefix(lowerType, "tuple(") && strings.HasSuffix(unwrappedType, ")") {
+			tupleArgs = splitCHTypeArgs(unwrappedType[len("Tuple(") : len(unwrappedType)-1])
+		}
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			et := elemType
+			if i < len(tupleArgs) {
+				et = stripCHTupleFieldName(tupleArgs[i])
+			}
+			out[i] = normalizeClickHouseValue(rv.Index(i).Interface(), et)
+		}
+		return out
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		var keyType, valType string
+		if strings.HasPrefix(lowerType, "map(") && strings.HasSuffix(unwrappedType, ")") {
+			args := splitCHTypeArgs(unwrappedType[len("Map(") : len(unwrappedType)-1])
+			if len(args) == 2 {
+				keyType, valType = args[0], args[1]
+			}
+		}
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			nk := normalizeClickHouseValue(iter.Key().Interface(), keyType)
+			ks, ok := nk.(string)
+			if !ok {
+				ks = fmt.Sprintf("%v", nk)
+			}
+			out[ks] = normalizeClickHouseValue(iter.Value().Interface(), valType)
+		}
+		return out
+	}
+
+	return v
 }
 
 func (c *ClickHouseDriver) BeginTx(ctx context.Context, database string) (*sql.Tx, error) {

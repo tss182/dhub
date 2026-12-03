@@ -6,12 +6,40 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	"dhub/internal/driver"
 	"dhub/internal/driver/mysqlmeta"
 )
+
+// maxPlaceholdersPerBatch caps bind parameters per multi-row INSERT below MySQL's 65,535 limit
+// (Error 1390: Prepared statement contains too many placeholders).
+const maxPlaceholdersPerBatch = 60000
+
+func insertBatchSize(numCols int) int {
+	if numCols <= 0 {
+		return 1
+	}
+	return max(1, maxPlaceholdersPerBatch/numCols)
+}
+
+func nextInsertBatchEnd(changes []driver.RowChange, start int, cols []string) int {
+	limit := insertBatchSize(len(cols))
+	end := start + 1
+	for end < len(changes) && (end-start) < limit {
+		next := changes[end]
+		if next.Type != "insert" {
+			break
+		}
+		if !slices.Equal(cols, sortedKeys(next.Changes)) {
+			break
+		}
+		end++
+	}
+	return end
+}
 
 // ErrNoRowKey is returned for an update or delete that carries no primary or unique key, which
 // would otherwise produce a WHERE clause matching every row.
@@ -78,31 +106,49 @@ func Apply(ctx context.Context, db *sql.DB, quote Quoter, schema, table string, 
 	types, _ := mysqlmeta.LoadColumnTypes(ctx, tx, typeSchema, table)
 
 	var total int64
-	for i, c := range changes {
+	for i := 0; i < len(changes); i++ {
+		c := changes[i]
 		switch c.Type {
 		case "insert":
-			vals, err := mysqlmeta.ConvertRow(types, c.Changes)
-			if err != nil {
-				return 0, fmt.Errorf("change %d: %w", i+1, err)
-			}
-			cols := make([]string, 0, len(vals))
-			marks := make([]string, 0, len(vals))
-			args := make([]any, 0, len(vals))
-			for _, k := range sortedKeys(vals) {
-				cols = append(cols, quote(k))
-				marks = append(marks, "?")
-				args = append(args, vals[k])
-			}
-			stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", target, strings.Join(cols, ", "), strings.Join(marks, ", "))
+			cols := sortedKeys(c.Changes)
 			if len(cols) == 0 {
-				stmt = fmt.Sprintf("INSERT INTO %s () VALUES ()", target)
+				res, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s () VALUES ()", target))
+				if err != nil {
+					return 0, err
+				}
+				n, _ := res.RowsAffected()
+				total += n
+				continue
 			}
+
+			batchEnd := nextInsertBatchEnd(changes, i, cols)
+			qCols := make([]string, len(cols))
+			marks := make([]string, len(cols))
+			for ci, k := range cols {
+				qCols[ci] = quote(k)
+				marks[ci] = "?"
+			}
+			rowTuple := "(" + strings.Join(marks, ", ") + ")"
+			tuples := make([]string, 0, batchEnd-i)
+			args := make([]any, 0, (batchEnd-i)*len(cols))
+			for b := i; b < batchEnd; b++ {
+				vals, err := mysqlmeta.ConvertRow(types, changes[b].Changes)
+				if err != nil {
+					return 0, fmt.Errorf("change %d: %w", b+1, err)
+				}
+				tuples = append(tuples, rowTuple)
+				for _, k := range cols {
+					args = append(args, vals[k])
+				}
+			}
+			stmt := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s", target, strings.Join(qCols, ", "), strings.Join(tuples, ", "))
 			res, err := tx.ExecContext(ctx, stmt, args...)
 			if err != nil {
 				return 0, err
 			}
 			n, _ := res.RowsAffected()
 			total += n
+			i = batchEnd - 1
 
 		case "update":
 			if len(c.Changes) == 0 {

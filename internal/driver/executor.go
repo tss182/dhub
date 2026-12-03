@@ -454,6 +454,155 @@ func ExecuteStatementsWithDialect(ctx context.Context, execer QueryExecer, req Q
 	return finishResult(""), nil
 }
 
+// ExecuteMSSQLBatches executes a T-SQL script split only on standalone GO [count] batch
+// separators, preserving variable and batch scope across semicolons and collecting all
+// result sets via rows.NextResultSet(). Single-SELECT queries are delegated to
+// ExecuteStatementsWithDialect so server-side paging continues to work.
+func ExecuteMSSQLBatches(ctx context.Context, execer QueryExecer, req QueryRequest) (*QueryResult, error) {
+	if len(SplitStatementsForDialect(req.SQL, "mssql")) == 1 && IsQueryReturningRows(req.SQL) {
+		return ExecuteStatementsWithDialect(ctx, execer, req, "mssql")
+	}
+
+	start := time.Now()
+	batches := SplitMSSQLBatches(req.SQL)
+	if len(batches) == 0 {
+		return &QueryResult{
+			ExecutionID: req.ExecutionID,
+			Columns:     []ColumnMeta{},
+			Rows:        [][]any{},
+			ElapsedMs:   0,
+		}, nil
+	}
+
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := req.Offset
+	if offset < 0 || strings.Contains(strings.ToUpper(req.SQL), " OFFSET ") {
+		offset = 0
+	}
+
+	const maxMSSQLBatchRepeat = 1000
+	var allResults []StatementResult
+	var lastResultWithRows *StatementResult
+
+	finishResult := func(errMsg string) *QueryResult {
+		totalElapsed := time.Since(start).Milliseconds()
+		var defCols []ColumnMeta
+		var defRows [][]any
+		var defHasMore bool
+		if lastResultWithRows != nil {
+			defCols = lastResultWithRows.Columns
+			defRows = lastResultWithRows.Rows
+			defHasMore = lastResultWithRows.HasMore
+		} else if len(allResults) > 0 {
+			last := allResults[len(allResults)-1]
+			defCols = last.Columns
+			defRows = last.Rows
+			defHasMore = last.HasMore
+		}
+		return &QueryResult{
+			ExecutionID: req.ExecutionID,
+			Columns:     defCols,
+			Rows:        defRows,
+			ElapsedMs:   totalElapsed,
+			HasMore:     defHasMore,
+			Error:       errMsg,
+			Results:     allResults,
+		}
+	}
+
+	failMidScript := func(batchIdx int, batchSQL string, batchElapsed int64, err error) (*QueryResult, error) {
+		if len(allResults) == 0 {
+			return nil, fmt.Errorf("error in batch %d: %w\nSQL: %s", batchIdx+1, err, TruncateSQL(batchSQL, 100))
+		}
+		allResults = append(allResults, StatementResult{
+			SQL:       batchSQL,
+			Columns:   []ColumnMeta{},
+			Rows:      [][]any{},
+			ElapsedMs: batchElapsed,
+			Error:     err.Error(),
+		})
+		return finishResult(fmt.Sprintf("error in batch %d: %v", batchIdx+1, err)), nil
+	}
+
+	for batchIdx, batch := range batches {
+		repeat := batch.Repeat
+		if repeat <= 0 {
+			repeat = 1
+		}
+		if repeat > maxMSSQLBatchRepeat {
+			repeat = maxMSSQLBatchRepeat
+		}
+
+		for rep := 0; rep < repeat; rep++ {
+			batchStart := time.Now()
+			rows, err := execer.QueryContext(ctx, batch.SQL)
+			if err != nil {
+				return failMidScript(batchIdx, batch.SQL, time.Since(batchStart).Milliseconds(), err)
+			}
+
+			stmtOffset := 0
+			if batchIdx == 0 && rep == 0 {
+				stmtOffset = offset
+			}
+			firstSet, err := scanRowsResultSet(rows, limit, stmtOffset, "mssql")
+			if err != nil {
+				rows.Close()
+				return failMidScript(batchIdx, batch.SQL, time.Since(batchStart).Milliseconds(), err)
+			}
+
+			var extraSets []scannedResultSet
+			for rows.NextResultSet() {
+				nextSet, nextErr := scanRowsResultSet(rows, limit, 0, "mssql")
+				if nextErr != nil {
+					rows.Close()
+					return failMidScript(batchIdx, batch.SQL, time.Since(batchStart).Milliseconds(), nextErr)
+				}
+				extraSets = append(extraSets, nextSet)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return failMidScript(batchIdx, batch.SQL, time.Since(batchStart).Milliseconds(), err)
+			}
+			rows.Close()
+
+			batchElapsed := time.Since(batchStart).Milliseconds()
+			if len(firstSet.columns) > 0 || len(extraSets) == 0 {
+				stmtRes := StatementResult{
+					SQL:          batch.SQL,
+					Columns:      firstSet.columns,
+					Rows:         firstSet.rows,
+					RowsAffected: int64(len(firstSet.rows)),
+					ElapsedMs:    batchElapsed,
+					HasMore:      firstSet.hasMore,
+				}
+				allResults = append(allResults, stmtRes)
+				if len(firstSet.columns) > 0 || len(extraSets) == 0 {
+					lastResultWithRows = &allResults[len(allResults)-1]
+				}
+			}
+			for _, extra := range extraSets {
+				extraRes := StatementResult{
+					SQL:          batch.SQL,
+					Columns:      extra.columns,
+					Rows:         extra.rows,
+					RowsAffected: int64(len(extra.rows)),
+					ElapsedMs:    batchElapsed,
+					HasMore:      extra.hasMore,
+				}
+				allResults = append(allResults, extraRes)
+				if len(extra.columns) > 0 {
+					lastResultWithRows = &allResults[len(allResults)-1]
+				}
+			}
+		}
+	}
+
+	return finishResult(""), nil
+}
+
 type scannedResultSet struct {
 	columns []ColumnMeta
 	rows    [][]any

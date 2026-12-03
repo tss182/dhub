@@ -76,6 +76,8 @@ export interface ColumnDefinition {
   comment: string;
   columnKind?: 'NORMAL' | 'VIRTUAL' | 'STORED';
   onUpdate?: string;
+  isUnsigned?: boolean;
+  isZerofill?: boolean;
 }
 
 export interface IndexColumnConfig {
@@ -575,6 +577,49 @@ export function normalizePgType(typeStr: string): string {
   return `${s}${arr}`;
 }
 
+export function parseMySqlColumnType(typeStr: string): {
+  baseType: string;
+  lengthOrValues: string;
+  isUnsigned: boolean;
+  isZerofill: boolean;
+} {
+  if (!typeStr) return { baseType: 'VARCHAR', lengthOrValues: '255', isUnsigned: false, isZerofill: false };
+  const clean = typeStr.trim();
+  const parenIdx = clean.indexOf('(');
+  if (parenIdx !== -1) {
+    const closeParenIdx = clean.lastIndexOf(')');
+    const base = clean.substring(0, parenIdx).trim().toUpperCase();
+    const lenOrVals = closeParenIdx > parenIdx ? clean.substring(parenIdx + 1, closeParenIdx).trim() : '';
+    const trailing = closeParenIdx > parenIdx ? clean.substring(closeParenIdx + 1).trim() : '';
+    const isUnsigned = /\bUNSIGNED\b/i.test(trailing) || /\bUNSIGNED\b/i.test(base);
+    const isZerofill = /\bZEROFILL\b/i.test(trailing) || /\bZEROFILL\b/i.test(base);
+    const cleanBase = base.replace(/\b(UNSIGNED|ZEROFILL)\b/gi, '').replace(/\s+/g, ' ').trim();
+    return { baseType: cleanBase, lengthOrValues: lenOrVals, isUnsigned, isZerofill };
+  }
+  const isUnsigned = /\bUNSIGNED\b/i.test(clean);
+  const isZerofill = /\bZEROFILL\b/i.test(clean);
+  const stripped = clean.replace(/\b(UNSIGNED|ZEROFILL)\b/gi, '').replace(/\s+/g, ' ').trim();
+  const parts = stripped.split(/\s+/);
+  return { baseType: (parts[0] || 'VARCHAR').toUpperCase(), lengthOrValues: '', isUnsigned, isZerofill };
+}
+
+function buildMySqlFullType(col: {
+  dataType: string;
+  lengthOrValues: string;
+  isUnsigned?: boolean;
+  isZerofill?: boolean;
+}): string {
+  const parsed = parseMySqlColumnType(col.dataType);
+  const len = col.lengthOrValues.trim() || parsed.lengthOrValues;
+  const unsigned = Boolean(col.isUnsigned) || parsed.isUnsigned;
+  const zerofill = Boolean(col.isZerofill) || parsed.isZerofill;
+  let t = parsed.baseType;
+  if (len) t += `(${len})`;
+  if (unsigned) t += ' UNSIGNED';
+  if (zerofill) t += ' ZEROFILL';
+  return t;
+}
+
 function parseColumnType(typeStr: string): { baseType: string; lengthOrValues: string } {
   if (!typeStr) return { baseType: 'VARCHAR', lengthOrValues: '255' };
   const clean = typeStr.trim();
@@ -713,10 +758,7 @@ function generateAlterSql({
       const colName = col.name.trim();
       const kind = col.columnKind || 'NORMAL';
       const isGenerated = kind === 'VIRTUAL' || kind === 'STORED';
-      let colDef = `${qMy(colName)} ${col.dataType.toUpperCase()}`;
-      if (col.lengthOrValues.trim()) {
-        colDef += `(${col.lengthOrValues.trim()})`;
-      }
+      let colDef = `${qMy(colName)} ${buildMySqlFullType(col)}`;
       if (isGenerated && col.defaultValue.trim()) {
         colDef += ` GENERATED ALWAYS AS (${col.defaultValue.trim()}) ${kind}`;
       }
@@ -755,11 +797,17 @@ function generateAlterSql({
         statements.push(`ALTER TABLE ${tableTarget} ADD COLUMN ${colDef}${positionClause};`);
         currentOrder.splice(idx, 0, colName);
       } else {
-        const origParsed = parseColumnType(origMatch.dataType);
+        const origParsed = parseMySqlColumnType(origMatch.dataType);
+        const colParsed = parseMySqlColumnType(col.dataType);
+        const colLen = col.lengthOrValues.trim() || colParsed.lengthOrValues;
+        const colUnsigned = Boolean(col.isUnsigned) || colParsed.isUnsigned;
+        const colZerofill = Boolean(col.isZerofill) || colParsed.isZerofill;
         const nameChanged = origMatch.name !== colName;
         const typeChanged =
-          origParsed.baseType !== col.dataType.toUpperCase() ||
-          origParsed.lengthOrValues !== col.lengthOrValues.trim();
+          origParsed.baseType !== colParsed.baseType ||
+          origParsed.lengthOrValues !== colLen ||
+          origParsed.isUnsigned !== colUnsigned ||
+          origParsed.isZerofill !== colZerofill;
         const nullChanged = origMatch.isNullable === col.isNotNull;
         const autoIncrChanged = Boolean(origMatch.isAutoIncrement) !== Boolean(col.isAutoIncrement);
         // A generated column keeps its expression in defaultValue; compare it through the kind/expression check.
@@ -857,11 +905,26 @@ function generateAlterSql({
         statements.push(`ALTER TABLE ${tableTarget} ${idxDef};`);
       } else {
         const colsMatch =
-          origIdxMatch.columns &&
-          origIdxMatch.columns.length === validCols.length &&
-          origIdxMatch.columns.every((c, i) => c === validCols[i].name.trim());
+          Boolean(origIdxMatch.columns) &&
+          origIdxMatch.columns!.length === validCols.length &&
+          origIdxMatch.columns!.every((c, i) => {
+            const origLen = origIdxMatch.subParts?.[i] && origIdxMatch.subParts[i] > 0 ? String(origIdxMatch.subParts[i]) : '';
+            const origOrder = origIdxMatch.descending?.[i] ? 'DESC' : 'ASC';
+            return (
+              c === validCols[i].name.trim() &&
+              origLen === (validCols[i].length || '').trim() &&
+              origOrder === validCols[i].order
+            );
+          });
         const nameMatch = origIdxMatch.name === idxName;
-        const typeMatch = (origIdxMatch.isUnique ? 'UNIQUE' : 'INDEX') === idx.type;
+        const origType: IndexDefinition['type'] = origIdxMatch.isUnique
+          ? 'UNIQUE'
+          : origIdxMatch.type?.toUpperCase() === 'FULLTEXT'
+          ? 'FULLTEXT'
+          : origIdxMatch.type?.toUpperCase() === 'SPATIAL'
+          ? 'SPATIAL'
+          : 'INDEX';
+        const typeMatch = origType === idx.type;
 
         if (!colsMatch || !nameMatch || !typeMatch) {
           statements.push(`ALTER TABLE ${tableTarget} DROP INDEX ${qMy(origIdxMatch.name)};`);
@@ -1516,10 +1579,7 @@ function generateCreateTableSql({
 
       const kind = col.columnKind || 'NORMAL';
       const isGenerated = kind === 'VIRTUAL' || kind === 'STORED';
-      let colDef = `  ${qMy(cName)} ${col.dataType.toUpperCase()}`;
-      if (col.lengthOrValues.trim()) {
-        colDef += `(${col.lengthOrValues.trim()})`;
-      }
+      let colDef = `  ${qMy(cName)} ${buildMySqlFullType(col)}`;
       if (isGenerated && col.defaultValue.trim()) {
         colDef += ` GENERATED ALWAYS AS (${col.defaultValue.trim()}) ${kind}`;
       }
@@ -2130,9 +2190,10 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
           setOriginalPrimaryKeys(pks);
 
           const mappedCols: ColumnDefinition[] = cols.map((col, idx) => {
-            const pgParsed = driver === 'postgres' ? parsePgColumnType(col.dataType) : null;
-            const parsed = pgParsed ?? parseColumnType(col.dataType);
             const isMySqlFamily = driver === 'mysql' || driver === 'mariadb';
+            const pgParsed = driver === 'postgres' ? parsePgColumnType(col.dataType) : null;
+            const myParsed = isMySqlFamily ? parseMySqlColumnType(col.dataType) : null;
+            const parsed = pgParsed ?? myParsed ?? parseColumnType(col.dataType);
             const kind = isMySqlFamily && (col.columnKind === 'VIRTUAL' || col.columnKind === 'STORED') ? col.columnKind : undefined;
             return {
               id: 'col-' + idx + '-' + col.name,
@@ -2147,7 +2208,14 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
               // The designer keeps a generated column's expression in defaultValue.
               defaultValue: kind ? col.generationExpression || '' : col.defaultValue || '',
               comment: col.comment || '',
-              ...(isMySqlFamily ? { columnKind: kind ?? ('NORMAL' as const), onUpdate: col.onUpdate || '' } : {}),
+              ...(isMySqlFamily
+                ? {
+                    columnKind: kind ?? ('NORMAL' as const),
+                    onUpdate: col.onUpdate || '',
+                    isUnsigned: myParsed?.isUnsigned ?? false,
+                    isZerofill: myParsed?.isZerofill ?? false,
+                  }
+                : {}),
             };
           });
 
@@ -2178,8 +2246,8 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
           const mappedIdxs: IndexDefinition[] = idxs.map((idx, i) => {
             let idxType: 'INDEX' | 'UNIQUE' | 'FULLTEXT' | 'SPATIAL' = 'INDEX';
             if (idx.isUnique) idxType = 'UNIQUE';
-            else if (idx.type === 'FULLTEXT') idxType = 'FULLTEXT';
-            else if (idx.type === 'SPATIAL') idxType = 'SPATIAL';
+            else if (idx.type?.toUpperCase() === 'FULLTEXT') idxType = 'FULLTEXT';
+            else if (idx.type?.toUpperCase() === 'SPATIAL') idxType = 'SPATIAL';
 
             return {
               id: 'idx-' + i + '-' + idx.name,
@@ -2187,10 +2255,10 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
               originalName: idx.name,
               type: idxType,
               method: idx.method ? idx.method.toUpperCase() : 'BTREE',
-              columns: (idx.columns || []).map((colName) => ({
+              columns: (idx.columns || []).map((colName, colIdx) => ({
                 name: colName,
-                order: 'ASC',
-                length: '',
+                order: idx.descending?.[colIdx] ? 'DESC' : 'ASC',
+                length: idx.subParts?.[colIdx] && idx.subParts[colIdx] > 0 ? String(idx.subParts[colIdx]) : '',
               })),
               comment: idx.comment || '',
             };
@@ -3648,6 +3716,43 @@ export const CreateTableModal: React.FC<CreateTableModalProps> = ({
                         className="w-full h-7 px-2.5 rounded bg-[#2b2d30] border border-[#393b40] focus:border-[#3574f0] focus:outline-none text-[#dfe1e5] font-mono"
                       />
                     </div>
+
+                    {/* Unsigned & Zerofill (MySQL / MariaDB only) */}
+                    {(driver === 'mysql' || driver === 'mariadb') && (
+                      <div className="grid grid-cols-[140px_1fr] items-center gap-4 py-1">
+                        <div />
+                        <div className="flex items-center gap-8">
+                          <label className="flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(activeCol.isUnsigned)}
+                              onChange={(e) =>
+                                handleUpdateColumn(activeCol.id, {
+                                  isUnsigned: e.target.checked,
+                                  isZerofill: e.target.checked ? activeCol.isZerofill : false,
+                                })
+                              }
+                              className="w-4 h-4 rounded border-[#393b40] bg-[#2b2d30] text-[#3574f0] focus:ring-0 cursor-pointer accent-[#3574f0]"
+                            />
+                            <span className="text-[#dfe1e5]">Unsigned</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(activeCol.isZerofill)}
+                              onChange={(e) =>
+                                handleUpdateColumn(activeCol.id, {
+                                  isZerofill: e.target.checked,
+                                  isUnsigned: e.target.checked ? true : activeCol.isUnsigned,
+                                })
+                              }
+                              className="w-4 h-4 rounded border-[#393b40] bg-[#2b2d30] text-[#3574f0] focus:ring-0 cursor-pointer accent-[#3574f0]"
+                            />
+                            <span className="text-[#dfe1e5]">Zerofill</span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Hidden (MySQL / MariaDB only) */}
                     {(driver === 'mysql' || driver === 'mariadb') && (

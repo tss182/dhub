@@ -84,10 +84,11 @@ export const MongoCollectionModal: React.FC<MongoCollectionModalProps> = ({
     setLoading(true);
     try {
       const collRef = `db.getCollection(${JSON.stringify(collectionName)})`;
-      const [statsRes, idxRes, structRes] = await Promise.all([
+      const [statsRes, idxRes, structRes, collInfoRes] = await Promise.all([
         execMql(`${collRef}.stats();`).catch(() => null),
         execMql(`${collRef}.getIndexes();`).catch(() => null),
         SchemaService.GetTableStructure(connectionId, database, database, collectionName).catch(() => null),
+        execMql(`db.runCommand(${JSON.stringify({ listCollections: 1, filter: { name: collectionName } })});`).catch(() => null),
       ]);
 
       if (statsRes?.rows?.length && statsRes.columns?.length) {
@@ -114,6 +115,48 @@ export const MongoCollectionModal: React.FC<MongoCollectionModalProps> = ({
 
       if (structRes?.ddl) {
         setDdlText(structRes.ddl);
+      }
+
+      if (collInfoRes?.rows?.length && collInfoRes.columns?.length) {
+        const firstRow = collInfoRes.rows[0] || [];
+        const infoObj: Record<string, any> = {};
+        collInfoRes.columns.forEach((c: any, i: number) => {
+          infoObj[c.name] = firstRow[i];
+        });
+
+        let opts: Record<string, any> = {};
+        if (typeof infoObj.options === 'string') {
+          try {
+            opts = JSON.parse(infoObj.options);
+          } catch {
+            opts = {};
+          }
+        } else if (infoObj.options && typeof infoObj.options === 'object') {
+          opts = infoObj.options;
+        }
+
+        const existingValidator = opts.validator ?? infoObj.validator;
+        if (existingValidator && typeof existingValidator === 'object' && Object.keys(existingValidator).length > 0) {
+          setValidatorText(JSON.stringify(existingValidator, null, 2));
+        } else if (typeof existingValidator === 'string' && existingValidator.trim()) {
+          setValidatorText(existingValidator);
+        } else {
+          setValidatorText('{\n  "$jsonSchema": {\n    "bsonType": "object"\n  }\n}');
+        }
+
+        const existingLevel = opts.validationLevel ?? infoObj.validationLevel;
+        if (existingLevel === 'strict' || existingLevel === 'moderate' || existingLevel === 'off') {
+          setValidationLevel(existingLevel);
+        } else {
+          setValidationLevel('strict');
+        }
+
+        const existingAction = opts.validationAction ?? infoObj.validationAction;
+        if (existingAction === 'error' || existingAction === 'warn') {
+          setValidationAction(existingAction);
+        } else {
+          setValidationAction('error');
+        }
       }
     } finally {
       setLoading(false);

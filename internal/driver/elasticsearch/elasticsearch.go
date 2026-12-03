@@ -496,7 +496,7 @@ func flattenMappingProps(prefix string, props map[string]esMappingProp, out *[]d
 
 		comment := ""
 		if kwField, hasKw := p.Fields["keyword"]; hasKw && (kwField.Type == "keyword" || kwField.Type == "") {
-			if keywordSubfields != nil {
+			if keywordSubfields != nil && p.Type == "text" {
 				keywordSubfields[fullName] = true
 			}
 			comment = "multi-field: .keyword"
@@ -580,7 +580,7 @@ func (e *ElasticsearchDriver) GetTableStructure(ctx context.Context, database, s
 }
 
 func (e *ElasticsearchDriver) resolveSortField(ctx context.Context, indexName, col string) string {
-	if col == "_id" || col == "_score" || col == "_doc" || strings.HasSuffix(col, ".keyword") {
+	if col == "_id" || col == "_index" || col == "_score" || col == "_doc" || strings.HasSuffix(col, ".keyword") {
 		return col
 	}
 	e.mu.Lock()
@@ -598,14 +598,19 @@ func (e *ElasticsearchDriver) resolveSortField(ctx context.Context, indexName, c
 	return col
 }
 
+type esSearchHit struct {
+	Index  string         `json:"_index"`
+	ID     string         `json:"_id"`
+	Score  *float64       `json:"_score"`
+	Sort   []any          `json:"sort,omitempty"`
+	Source map[string]any `json:"_source"`
+}
+
 type esSearchResponse struct {
-	Hits struct {
+	ScrollID string `json:"_scroll_id,omitempty"`
+	Hits     struct {
 		Total json.RawMessage `json:"total"`
-		Hits  []struct {
-			ID     string         `json:"_id"`
-			Score  *float64       `json:"_score"`
-			Source map[string]any `json:"_source"`
-		} `json:"hits"`
+		Hits  []esSearchHit   `json:"hits"`
 	} `json:"hits"`
 	Aggregations map[string]any `json:"aggregations,omitempty"`
 }
@@ -756,6 +761,10 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 	}
 
 	hasScore := false
+	includeIndex := false
+	firstHitIdx := ""
+	multiIndex := false
+	differsFromTarget := false
 	fieldSet := make(map[string]bool)
 	inferredDT := make(map[string]string)
 	inferredRT := make(map[string]string)
@@ -763,6 +772,16 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 	for _, hit := range resp.Hits.Hits {
 		if hit.Score != nil {
 			hasScore = true
+		}
+		if hit.Index != "" {
+			if firstHitIdx == "" {
+				firstHitIdx = hit.Index
+			} else if hit.Index != firstHitIdx {
+				multiIndex = true
+			}
+			if indexName != "" && hit.Index != indexName {
+				differsFromTarget = true
+			}
 		}
 		for k, v := range hit.Source {
 			fieldSet[k] = true
@@ -774,6 +793,9 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 				}
 			}
 		}
+	}
+	if firstHitIdx != "" && (multiIndex || differsFromTarget || indexName == "" || strings.ContainsAny(indexName, ",*")) {
+		includeIndex = true
 	}
 
 	var columns []driver.ColumnMeta
@@ -789,6 +811,8 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 			switch sc {
 			case "_id":
 				columns = append(columns, driver.ColumnMeta{Name: "_id", DataType: "keyword", RawType: "string", IsPrimaryKey: true, IsNullable: false})
+			case "_index":
+				columns = append(columns, driver.ColumnMeta{Name: "_index", DataType: "keyword", RawType: "string", IsNullable: false})
 			case "_score":
 				hasScore = true
 				columns = append(columns, driver.ColumnMeta{Name: "_score", DataType: "float", RawType: "number", IsNullable: true})
@@ -805,6 +829,9 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 	} else {
 		columns = []driver.ColumnMeta{
 			{Name: "_id", DataType: "keyword", RawType: "string", IsPrimaryKey: true, IsNullable: false},
+		}
+		if includeIndex {
+			columns = append(columns, driver.ColumnMeta{Name: "_index", DataType: "keyword", RawType: "string", IsNullable: false})
 		}
 		if hasScore {
 			columns = append(columns, driver.ColumnMeta{Name: "_score", DataType: "float", RawType: "number", IsNullable: true})
@@ -827,26 +854,7 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 
 	rows := make([][]any, hitCount)
 	for rIdx, hit := range resp.Hits.Hits {
-		row := make([]any, 0, len(columns))
-		for _, col := range columns {
-			switch col.Name {
-			case "_id":
-				row = append(row, hit.ID)
-			case "_score":
-				if hit.Score != nil {
-					row = append(row, *hit.Score)
-				} else {
-					row = append(row, nil)
-				}
-			default:
-				if hit.Source != nil {
-					row = append(row, formatESCellValue(lookupNestedField(hit.Source, col.Name)))
-				} else {
-					row = append(row, nil)
-				}
-			}
-		}
-		rows[rIdx] = row
+		rows[rIdx] = extractRowForColumns(hit, columns)
 	}
 
 	return &driver.QueryResult{
@@ -861,6 +869,31 @@ func (e *ElasticsearchDriver) hitsToQueryResult(ctx context.Context, execID, ind
 		SourceTable:  indexName,
 		PrimaryKeys:  []string{"_id"},
 	}
+}
+
+func extractRowForColumns(hit esSearchHit, columns []driver.ColumnMeta) []any {
+	row := make([]any, 0, len(columns))
+	for _, col := range columns {
+		switch col.Name {
+		case "_id":
+			row = append(row, hit.ID)
+		case "_index":
+			row = append(row, hit.Index)
+		case "_score":
+			if hit.Score != nil {
+				row = append(row, *hit.Score)
+			} else {
+				row = append(row, nil)
+			}
+		default:
+			if hit.Source != nil {
+				row = append(row, formatESCellValue(lookupNestedField(hit.Source, col.Name)))
+			} else {
+				row = append(row, nil)
+			}
+		}
+	}
+	return row
 }
 
 func lookupNestedField(m map[string]any, path string) any {
@@ -977,7 +1010,17 @@ func splitKeywordTopLevel(s, kw string) []string {
 	return parts
 }
 
+func (e *ElasticsearchDriver) parseWhereToESQuery(ctx context.Context, indexName, where string) map[string]any {
+	return parseWhereToESQueryWithResolver(where, func(col string) string {
+		return e.resolveSortField(ctx, indexName, col)
+	})
+}
+
 func parseSimpleWhereToESQuery(where string) map[string]any {
+	return parseWhereToESQueryWithResolver(where, nil)
+}
+
+func parseWhereToESQueryWithResolver(where string, resolveExactField func(string) string) map[string]any {
 	where = strings.TrimSpace(where)
 	if where == "" {
 		return map[string]any{"match_all": map[string]any{}}
@@ -1004,7 +1047,7 @@ func parseSimpleWhereToESQuery(where string) map[string]any {
 	if len(orBranches) > 1 {
 		should := make([]map[string]any, 0, len(orBranches))
 		for _, br := range orBranches {
-			should = append(should, parseSimpleWhereToESQuery(br))
+			should = append(should, parseWhereToESQueryWithResolver(br, resolveExactField))
 		}
 		return map[string]any{
 			"bool": map[string]any{
@@ -1036,7 +1079,7 @@ func parseSimpleWhereToESQuery(where string) map[string]any {
 			inner := strings.TrimSpace(p[1 : len(p)-1])
 			if inner != "" {
 				if len(splitKeywordTopLevel(inner, "OR")) > 1 || len(splitKeywordTopLevel(inner, "AND")) > 1 {
-					must = append(must, parseSimpleWhereToESQuery(strings.ReplaceAll(inner, "\x00", "AND")))
+					must = append(must, parseWhereToESQueryWithResolver(strings.ReplaceAll(inner, "\x00", "AND"), resolveExactField))
 					continue
 				}
 				p = inner
@@ -1115,9 +1158,13 @@ func parseSimpleWhereToESQuery(where string) map[string]any {
 			if key == "_id" {
 				q = map[string]any{"ids": map[string]any{"values": strVals}}
 			} else {
+				queryKey := key
+				if resolveExactField != nil {
+					queryKey = resolveExactField(key)
+				}
 				shouldTerms := make([]map[string]any, 0, len(vals))
 				for _, v := range vals {
-					shouldTerms = append(shouldTerms, map[string]any{"match_phrase": map[string]any{key: v}})
+					shouldTerms = append(shouldTerms, map[string]any{"match_phrase": map[string]any{queryKey: v}})
 				}
 				q = map[string]any{
 					"bool": map[string]any{
@@ -1154,12 +1201,20 @@ func parseSimpleWhereToESQuery(where string) map[string]any {
 
 		switch op {
 		case "=":
+			queryKey := key
+			if resolveExactField != nil {
+				queryKey = resolveExactField(key)
+			}
 			must = append(must, map[string]any{
-				"match": map[string]any{key: val},
+				"match": map[string]any{queryKey: val},
 			})
 		case "!=", "<>":
+			queryKey := key
+			if resolveExactField != nil {
+				queryKey = resolveExactField(key)
+			}
 			mustNot = append(mustNot, map[string]any{
-				"match": map[string]any{key: val},
+				"match": map[string]any{queryKey: val},
 			})
 		case ">", ">=", "<", "<=":
 			rangeKey := map[string]string{
@@ -1502,6 +1557,293 @@ func (e *ElasticsearchDriver) executeDeepSearch(ctx context.Context, idxName str
 	return finalBytes, err
 }
 
+var _ driver.RowStreamer = (*ElasticsearchDriver)(nil)
+
+func (e *ElasticsearchDriver) buildESSorts(ctx context.Context, idxName, orderByExpr string) []map[string]any {
+	if strings.TrimSpace(orderByExpr) == "" {
+		return nil
+	}
+	var sorts []map[string]any
+	for _, part := range strings.Split(orderByExpr, ",") {
+		fields := strings.Fields(strings.TrimSpace(part))
+		if len(fields) == 0 {
+			continue
+		}
+		col := stripIdentQuotes(fields[0])
+		if col == "_id" {
+			// ES 7/8 disallows sorting on _id by default unless fielddata or _doc is used; skip _id sort if unmapped
+			continue
+		}
+		sortField := e.resolveSortField(ctx, idxName, col)
+		dir := "asc"
+		if len(fields) > 1 && strings.EqualFold(fields[1], "DESC") {
+			dir = "desc"
+		}
+		sorts = append(sorts, map[string]any{sortField: map[string]any{"order": dir}})
+	}
+	return sorts
+}
+
+// StreamQuery streams query rows without OFFSET paging using Point-In-Time + search_after
+// for Elasticsearch, falling back to scroll when PIT is unsupported (e.g. OpenSearch or older ES).
+func (e *ElasticsearchDriver) StreamQuery(ctx context.Context, req driver.QueryRequest, onRow func(cols []driver.ColumnMeta, row []any) error) error {
+	stmts := driver.SplitHTTPOrSQLStatements(req.SQL)
+	if len(stmts) == 0 {
+		return nil
+	}
+	for _, stmt := range stmts {
+		subReq := req
+		subReq.SQL = stmt
+		if err := e.streamSingle(ctx, subReq, onRow); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ElasticsearchDriver) streamSingle(ctx context.Context, req driver.QueryRequest, onRow func(cols []driver.ColumnMeta, row []any) error) error {
+	rawSQL := strings.TrimSpace(req.SQL)
+	if rawSQL == "" {
+		return nil
+	}
+
+	match := sqlSelectRegex.FindStringSubmatch(rawSQL)
+	if len(match) <= 2 || strings.Contains(strings.ToUpper(rawSQL), " GROUP BY ") {
+		res, err := e.executeSingle(ctx, req)
+		if err != nil {
+			return err
+		}
+		for _, row := range res.Rows {
+			if err := onRow(res.Columns, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	selectedCols, sourceFields := parseESSelectProjection(match[1])
+	idxName := stripIdentQuotes(match[2])
+	limit := 0
+	if match[5] != "" {
+		if l, err := strconv.Atoi(match[5]); err == nil && l > 0 {
+			limit = l
+		}
+	} else if req.Limit > 0 {
+		limit = req.Limit
+	}
+	offset := 0
+	if match[6] != "" {
+		if o, err := strconv.Atoi(match[6]); err == nil && o >= 0 {
+			offset = o
+		}
+	} else if req.Offset > 0 {
+		offset = req.Offset
+	}
+
+	query := e.parseWhereToESQuery(ctx, idxName, match[3])
+	sorts := e.buildESSorts(ctx, idxName, match[4])
+
+	var pitID string
+	if !e.isOpenSearch() {
+		pitRespBytes, _, pitErr := e.doRequest(ctx, http.MethodPost, "/"+url.PathEscape(idxName)+"/_pit?keep_alive=2m", nil)
+		if pitErr == nil {
+			var pitEnv struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(pitRespBytes, &pitEnv) == nil && pitEnv.ID != "" {
+				pitID = pitEnv.ID
+				defer func() {
+					cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_, _, _ = e.doRequest(cleanCtx, http.MethodDelete, "/_pit", map[string]any{"id": pitID})
+				}()
+			}
+		}
+	}
+
+	const defaultStreamBatchSize = 1000
+	var cols []driver.ColumnMeta
+	seenTotal := 0
+	emitted := 0
+
+	emitBatch := func(searchResp esSearchResponse) (int, error) {
+		if len(searchResp.Hits.Hits) == 0 {
+			return 0, nil
+		}
+		if cols == nil {
+			res := e.hitsToQueryResult(ctx, req.ExecutionID, idxName, searchResp, 0, len(searchResp.Hits.Hits), 0, false, selectedCols)
+			cols = res.Columns
+		}
+		for _, hit := range searchResp.Hits.Hits {
+			if seenTotal < offset {
+				seenTotal++
+				continue
+			}
+			seenTotal++
+			if limit > 0 && emitted >= limit {
+				return len(searchResp.Hits.Hits), nil
+			}
+			row := extractRowForColumns(hit, cols)
+			if err := onRow(cols, row); err != nil {
+				return 0, err
+			}
+			emitted++
+			if limit > 0 && emitted >= limit {
+				return len(searchResp.Hits.Hits), nil
+			}
+		}
+		return len(searchResp.Hits.Hits), nil
+	}
+
+	nextBatchSize := func() int {
+		bs := defaultStreamBatchSize
+		if limit > 0 {
+			rem := (offset + limit) - seenTotal
+			if rem <= 0 {
+				return 0
+			}
+			if rem < bs {
+				bs = rem
+			}
+		}
+		return bs
+	}
+
+	if pitID != "" {
+		pitSorts := make([]map[string]any, 0, len(sorts)+1)
+		pitSorts = append(pitSorts, sorts...)
+		pitSorts = append(pitSorts, map[string]any{"_shard_doc": "asc"})
+
+		var searchAfter []any
+		for {
+			batchSize := nextBatchSize()
+			if batchSize <= 0 {
+				break
+			}
+			stepBody := map[string]any{
+				"size":             batchSize,
+				"sort":             pitSorts,
+				"track_total_hits": false,
+				"query":            query,
+				"pit":              map[string]any{"id": pitID, "keep_alive": "2m"},
+			}
+			if len(selectedCols) > 0 {
+				if len(sourceFields) > 0 {
+					stepBody["_source"] = sourceFields
+				} else {
+					stepBody["_source"] = false
+				}
+			}
+			if len(searchAfter) > 0 {
+				stepBody["search_after"] = searchAfter
+			}
+
+			respBytes, _, err := e.doRequest(ctx, http.MethodPost, "/_search", stepBody)
+			if err != nil {
+				return err
+			}
+			var searchResp esSearchResponse
+			if err := decodeJSONUseNumber(respBytes, &searchResp); err != nil {
+				return err
+			}
+			n, err := emitBatch(searchResp)
+			if err != nil {
+				return err
+			}
+			if n == 0 || n < batchSize || (limit > 0 && emitted >= limit) {
+				break
+			}
+			lastSort := searchResp.Hits.Hits[n-1].Sort
+			if len(lastSort) == 0 {
+				break
+			}
+			searchAfter = lastSort
+		}
+		return nil
+	}
+
+	// Fallback to scroll API when PIT is unsupported (e.g. OpenSearch or older Elasticsearch).
+	scrollSorts := make([]map[string]any, 0, len(sorts)+1)
+	if len(sorts) > 0 {
+		scrollSorts = append(scrollSorts, sorts...)
+	} else {
+		scrollSorts = append(scrollSorts, map[string]any{"_doc": "asc"})
+	}
+
+	var scrollID string
+	defer func() {
+		if scrollID != "" {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _, _ = e.doRequest(cleanCtx, http.MethodDelete, "/_search/scroll", map[string]any{"scroll_id": scrollID})
+		}
+	}()
+
+	batchSize := nextBatchSize()
+	if batchSize <= 0 {
+		return nil
+	}
+	initBody := map[string]any{
+		"size":             batchSize,
+		"sort":             scrollSorts,
+		"track_total_hits": false,
+		"query":            query,
+	}
+	if len(selectedCols) > 0 {
+		if len(sourceFields) > 0 {
+			initBody["_source"] = sourceFields
+		} else {
+			initBody["_source"] = false
+		}
+	}
+
+	respBytes, _, err := e.doRequest(ctx, http.MethodPost, "/"+url.PathEscape(idxName)+"/_search?scroll=2m", initBody)
+	if err != nil {
+		return err
+	}
+	var searchResp esSearchResponse
+	if err := decodeJSONUseNumber(respBytes, &searchResp); err != nil {
+		return err
+	}
+	scrollID = searchResp.ScrollID
+	n, err := emitBatch(searchResp)
+	if err != nil {
+		return err
+	}
+	if n == 0 || n < batchSize || scrollID == "" || (limit > 0 && emitted >= limit) {
+		return nil
+	}
+
+	for {
+		if limit > 0 && emitted >= limit {
+			break
+		}
+		scrollReq := map[string]any{
+			"scroll":    "2m",
+			"scroll_id": scrollID,
+		}
+		respBytes, _, err := e.doRequest(ctx, http.MethodPost, "/_search/scroll", scrollReq)
+		if err != nil {
+			return err
+		}
+		var pageResp esSearchResponse
+		if err := decodeJSONUseNumber(respBytes, &pageResp); err != nil {
+			return err
+		}
+		if pageResp.ScrollID != "" {
+			scrollID = pageResp.ScrollID
+		}
+		n, err := emitBatch(pageResp)
+		if err != nil {
+			return err
+		}
+		if n == 0 || n < batchSize || (limit > 0 && emitted >= limit) {
+			break
+		}
+	}
+	return nil
+}
+
 func (e *ElasticsearchDriver) Execute(ctx context.Context, req driver.QueryRequest) (*driver.QueryResult, error) {
 	start := time.Now()
 	stmts := driver.SplitHTTPOrSQLStatements(req.SQL)
@@ -1643,7 +1985,7 @@ func (e *ElasticsearchDriver) executeSingle(ctx context.Context, req driver.Quer
 		if len(match) > 2 {
 			whereStr = strings.TrimSpace(match[2])
 		}
-		body := map[string]any{"query": parseSimpleWhereToESQuery(whereStr)}
+		body := map[string]any{"query": e.parseWhereToESQuery(ctx, idxName, whereStr)}
 		respBytes, _, err := e.doRequest(ctx, http.MethodPost, "/"+url.PathEscape(idxName)+"/_delete_by_query?refresh=true&conflicts=proceed", body)
 		if err != nil {
 			return nil, err
@@ -1666,7 +2008,7 @@ func (e *ElasticsearchDriver) executeSingle(ctx context.Context, req driver.Quer
 		idxName := stripIdentQuotes(match[1])
 		body := map[string]any{}
 		if len(match) > 2 && strings.TrimSpace(match[2]) != "" {
-			body["query"] = parseSimpleWhereToESQuery(match[2])
+			body["query"] = e.parseWhereToESQuery(ctx, idxName, match[2])
 		}
 		respBytes, _, err := e.doRequest(ctx, http.MethodPost, "/"+url.PathEscape(idxName)+"/_count", body)
 		if err != nil {
@@ -1715,7 +2057,7 @@ func (e *ElasticsearchDriver) executeSingle(ctx context.Context, req driver.Quer
 			"from":             offset,
 			"size":             limit,
 			"track_total_hits": true,
-			"query":            parseSimpleWhereToESQuery(match[3]),
+			"query":            e.parseWhereToESQuery(ctx, idxName, match[3]),
 		}
 		if len(selectedCols) > 0 {
 			if len(sourceFields) > 0 {
@@ -1725,28 +2067,8 @@ func (e *ElasticsearchDriver) executeSingle(ctx context.Context, req driver.Quer
 			}
 		}
 
-		if strings.TrimSpace(match[4]) != "" {
-			var sorts []map[string]any
-			for _, part := range strings.Split(match[4], ",") {
-				fields := strings.Fields(strings.TrimSpace(part))
-				if len(fields) == 0 {
-					continue
-				}
-				col := stripIdentQuotes(fields[0])
-				if col == "_id" {
-					// ES 7/8 disallows sorting on _id by default unless fielddata or _doc is used; skip _id sort if unmapped
-					continue
-				}
-				sortField := e.resolveSortField(ctx, idxName, col)
-				dir := "asc"
-				if len(fields) > 1 && strings.EqualFold(fields[1], "DESC") {
-					dir = "desc"
-				}
-				sorts = append(sorts, map[string]any{sortField: map[string]any{"order": dir}})
-			}
-			if len(sorts) > 0 {
-				body["sort"] = sorts
-			}
+		if sorts := e.buildESSorts(ctx, idxName, match[4]); len(sorts) > 0 {
+			body["sort"] = sorts
 		}
 
 		var respBytes []byte
@@ -1890,9 +2212,14 @@ func parseESFieldValue(v any) any {
 		trimmed := strings.TrimSpace(s)
 		if (strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) ||
 			(strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
 			var parsed any
-			if decodeJSONUseNumber([]byte(trimmed), &parsed) == nil {
-				return parsed
+			if dec.Decode(&parsed) == nil {
+				var trailing any
+				if dec.Decode(&trailing) == io.EOF {
+					return parsed
+				}
 			}
 		}
 	}
@@ -1979,6 +2306,20 @@ func (e *ElasticsearchDriver) GenerateDMLPreview(database, schema, table string,
 	return statements, nil
 }
 
+func resolveChangeTargetIndex(defaultTable string, c driver.RowChange) (targetIdx string, explicit bool, err error) {
+	idx := cleanIDValue(c.PrimaryKey["_index"])
+	if idx == "" {
+		idx = cleanIDValue(c.Changes["_index"])
+	}
+	if idx != "" {
+		if err := validateESPathSegment(idx, "index"); err != nil {
+			return "", false, err
+		}
+		return idx, true, nil
+	}
+	return defaultTable, false, nil
+}
+
 func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
 	e.mu.Lock()
 	ro := e.readOnly
@@ -1997,13 +2338,21 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 	if len(changes) > 1 {
 		var ndjson bytes.Buffer
 		var expectedOps int64
+		allExplicitIndex := true
 		for _, c := range changes {
+			targetIdx, explicitIdx, err := resolveChangeTargetIndex(table, c)
+			if err != nil {
+				return 0, err
+			}
+			if !explicitIdx {
+				allExplicitIndex = false
+			}
 			switch c.Type {
 			case "insert":
 				doc := make(map[string]any)
 				var docID string
 				for k, v := range c.Changes {
-					if k == "_score" {
+					if k == "_score" || k == "_index" {
 						continue
 					}
 					if k == "_id" {
@@ -2013,7 +2362,13 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 					}
 				}
 				meta := map[string]any{}
+				if explicitIdx {
+					meta["_index"] = targetIdx
+				}
 				if docID != "" {
+					if err := validateESPathSegment(docID, "document _id"); err != nil {
+						return 0, err
+					}
 					meta["_id"] = docID
 				}
 				metaLine, _ := json.Marshal(map[string]any{"index": meta})
@@ -2026,19 +2381,23 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 
 			case "update":
 				docID := cleanIDValue(c.PrimaryKey["_id"])
-				if docID == "" {
-					continue
+				if err := validateESPathSegment(docID, "document _id"); err != nil {
+					return 0, err
 				}
 				doc := make(map[string]any)
 				for k, v := range c.Changes {
-					if k != "_id" && k != "_score" {
+					if k != "_id" && k != "_score" && k != "_index" {
 						doc[k] = parseESFieldValue(v)
 					}
 				}
 				if len(doc) == 0 {
 					continue
 				}
-				metaLine, _ := json.Marshal(map[string]any{"update": map[string]any{"_id": docID}})
+				meta := map[string]any{"_id": docID}
+				if explicitIdx {
+					meta["_index"] = targetIdx
+				}
+				metaLine, _ := json.Marshal(map[string]any{"update": meta})
 				docLine, _ := json.Marshal(map[string]any{"doc": doc})
 				ndjson.Write(metaLine)
 				ndjson.WriteByte('\n')
@@ -2048,10 +2407,14 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 
 			case "delete":
 				docID := cleanIDValue(c.PrimaryKey["_id"])
-				if docID == "" {
-					continue
+				if err := validateESPathSegment(docID, "document _id"); err != nil {
+					return 0, err
 				}
-				metaLine, _ := json.Marshal(map[string]any{"delete": map[string]any{"_id": docID}})
+				meta := map[string]any{"_id": docID}
+				if explicitIdx {
+					meta["_index"] = targetIdx
+				}
+				metaLine, _ := json.Marshal(map[string]any{"delete": meta})
 				ndjson.Write(metaLine)
 				ndjson.WriteByte('\n')
 				expectedOps++
@@ -2063,31 +2426,45 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 		}
 
 		bulkPath := fmt.Sprintf("/%s/_bulk?refresh=wait_for", url.PathEscape(table))
+		if allExplicitIndex && strings.ContainsAny(table, ",*") {
+			bulkPath = "/_bulk?refresh=wait_for"
+		}
 		respBytes, _, err := e.doRequest(ctx, http.MethodPost, bulkPath, ndjson.Bytes())
 		if err != nil {
 			return 0, err
 		}
 
 		var bulkResp struct {
-			Errors bool              `json:"errors"`
+			Errors bool `json:"errors"`
 			Items  []map[string]struct {
-				Status int `json:"status"`
+				ID     string `json:"_id"`
+				Status int    `json:"status"`
+				Result string `json:"result"`
 				Error  *struct {
 					Type   string `json:"type"`
 					Reason string `json:"reason"`
 				} `json:"error,omitempty"`
 			} `json:"items"`
 		}
-		if json.Unmarshal(respBytes, &bulkResp) == nil && bulkResp.Errors {
+		if json.Unmarshal(respBytes, &bulkResp) == nil {
 			var succeeded int64
 			var firstErr string
 			for _, item := range bulkResp.Items {
-				for _, opRes := range item {
-					if opRes.Error != nil {
+				for action, opRes := range item {
+					switch {
+					case opRes.Error != nil:
 						if firstErr == "" {
 							firstErr = fmt.Sprintf("%s: %s", opRes.Error.Type, opRes.Error.Reason)
 						}
-					} else if opRes.Status < 400 {
+					case opRes.Status == http.StatusNotFound || opRes.Result == "not_found":
+						if firstErr == "" {
+							firstErr = fmt.Sprintf("%s %q: document not found in index %q (404)", action, opRes.ID, table)
+						}
+					case opRes.Status >= 400:
+						if firstErr == "" {
+							firstErr = fmt.Sprintf("%s %q failed with status %d", action, opRes.ID, opRes.Status)
+						}
+					default:
 						succeeded++
 					}
 				}
@@ -2095,18 +2472,25 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 			if firstErr != "" {
 				return succeeded, fmt.Errorf("elasticsearch bulk error: %s", firstErr)
 			}
+			if bulkResp.Errors {
+				return succeeded, fmt.Errorf("elasticsearch bulk request reported errors")
+			}
 		}
 		return expectedOps, nil
 	}
 
 	var totalAffected int64
 	for _, c := range changes {
+		targetIdx, _, err := resolveChangeTargetIndex(table, c)
+		if err != nil {
+			return totalAffected, err
+		}
 		switch c.Type {
 		case "insert":
 			doc := make(map[string]any)
 			var docID string
 			for k, v := range c.Changes {
-				if k == "_score" {
+				if k == "_score" || k == "_index" {
 					continue
 				}
 				if k == "_id" {
@@ -2119,12 +2503,12 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 				if err := validateESPathSegment(docID, "document _id"); err != nil {
 					return totalAffected, err
 				}
-				path := fmt.Sprintf("/%s/_doc/%s?refresh=wait_for", url.PathEscape(table), url.PathEscape(docID))
+				path := fmt.Sprintf("/%s/_doc/%s?refresh=wait_for", url.PathEscape(targetIdx), url.PathEscape(docID))
 				if _, _, err := e.doRequest(ctx, http.MethodPut, path, doc); err != nil {
 					return totalAffected, err
 				}
 			} else {
-				path := fmt.Sprintf("/%s/_doc?refresh=wait_for", url.PathEscape(table))
+				path := fmt.Sprintf("/%s/_doc?refresh=wait_for", url.PathEscape(targetIdx))
 				if _, _, err := e.doRequest(ctx, http.MethodPost, path, doc); err != nil {
 					return totalAffected, err
 				}
@@ -2138,14 +2522,24 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 			}
 			doc := make(map[string]any)
 			for k, v := range c.Changes {
-				if k != "_id" && k != "_score" {
+				if k != "_id" && k != "_score" && k != "_index" {
 					doc[k] = parseESFieldValue(v)
 				}
 			}
 			if len(doc) > 0 {
-				path := fmt.Sprintf("/%s/_update/%s?refresh=wait_for", url.PathEscape(table), url.PathEscape(docID))
-				if _, _, err := e.doRequest(ctx, http.MethodPost, path, map[string]any{"doc": doc}); err != nil {
+				path := fmt.Sprintf("/%s/_update/%s?refresh=wait_for", url.PathEscape(targetIdx), url.PathEscape(docID))
+				respBytes, status, err := e.doRequest(ctx, http.MethodPost, path, map[string]any{"doc": doc})
+				if err != nil {
+					if status == http.StatusNotFound {
+						return totalAffected, fmt.Errorf("document %q not found in index %q: %w", docID, targetIdx, err)
+					}
 					return totalAffected, err
+				}
+				var res struct {
+					Result string `json:"result"`
+				}
+				if json.Unmarshal(respBytes, &res) == nil && res.Result == "not_found" {
+					return totalAffected, fmt.Errorf("document %q not found in index %q", docID, targetIdx)
 				}
 				totalAffected++
 			}
@@ -2155,9 +2549,19 @@ func (e *ElasticsearchDriver) ApplyChanges(ctx context.Context, database, schema
 			if err := validateESPathSegment(docID, "document _id"); err != nil {
 				return totalAffected, err
 			}
-			path := fmt.Sprintf("/%s/_doc/%s?refresh=wait_for", url.PathEscape(table), url.PathEscape(docID))
-			if _, _, err := e.doRequest(ctx, http.MethodDelete, path, nil); err != nil {
+			path := fmt.Sprintf("/%s/_doc/%s?refresh=wait_for", url.PathEscape(targetIdx), url.PathEscape(docID))
+			respBytes, status, err := e.doRequest(ctx, http.MethodDelete, path, nil)
+			if err != nil {
+				if status == http.StatusNotFound {
+					return totalAffected, fmt.Errorf("document %q not found in index %q: %w", docID, targetIdx, err)
+				}
 				return totalAffected, err
+			}
+			var res struct {
+				Result string `json:"result"`
+			}
+			if json.Unmarshal(respBytes, &res) == nil && res.Result == "not_found" {
+				return totalAffected, fmt.Errorf("document %q not found in index %q", docID, targetIdx)
 			}
 			totalAffected++
 		}

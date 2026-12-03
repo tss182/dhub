@@ -10,6 +10,7 @@ import (
 	"dhub/internal/driver"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func TestStripCollectionAndFieldQuotes(t *testing.T) {
@@ -99,6 +100,55 @@ func TestParseID(t *testing.T) {
 	s := parseID(normalStr)
 	if s != "user_123" {
 		t.Errorf("expected user_123, got %v", s)
+	}
+
+	dec, _ := primitive.ParseDecimal128("123.45")
+	if got := parseID(dec); got != dec {
+		t.Errorf("expected Decimal128 preserved, got %T", got)
+	}
+	if got := parseID(int64(9007199254740993)); got != int64(9007199254740993) {
+		t.Errorf("expected int64 preserved, got %T", got)
+	}
+}
+
+func TestResolveIDFilterValueLosslessTypes(t *testing.T) {
+	// ObjectId
+	oidVal := resolveIDFilterValue("507f1f77bcf86cd799439011", "objectId")
+	if _, ok := oidVal.(primitive.ObjectID); !ok {
+		t.Errorf("expected primitive.ObjectID, got %T", oidVal)
+	}
+
+	// UUID via typeHint and via wrapper
+	uuidStr := "550e8400-e29b-41d4-a716-446655440000"
+	uuidVal := resolveIDFilterValue(uuidStr, "uuid")
+	if bin, ok := uuidVal.(primitive.Binary); !ok || bin.Subtype != 4 || len(bin.Data) != 16 {
+		t.Errorf("expected UUID primitive.Binary(subtype=4, len=16), got %T(%+v)", uuidVal, uuidVal)
+	}
+	uuidWrapped := resolveIDFilterValue(`UUID("550e8400-e29b-41d4-a716-446655440000")`, "")
+	if bin, ok := uuidWrapped.(primitive.Binary); !ok || bin.Subtype != 4 || len(bin.Data) != 16 {
+		t.Errorf("expected wrapped UUID primitive.Binary, got %T(%+v)", uuidWrapped, uuidWrapped)
+	}
+
+	// Int64 (beyond JS safe integer)
+	longVal := resolveIDFilterValue("9007199254740993", "long")
+	if n, ok := longVal.(int64); !ok || n != 9007199254740993 {
+		t.Errorf("expected int64(9007199254740993), got %T(%v)", longVal, longVal)
+	}
+	longFromFloat := resolveIDFilterValue(float64(42), "long")
+	if n, ok := longFromFloat.(int64); !ok || n != 42 {
+		t.Errorf("expected int64(42), got %T(%v)", longFromFloat, longFromFloat)
+	}
+
+	// Decimal128
+	decVal := resolveIDFilterValue("99.95", "decimal")
+	if _, ok := decVal.(primitive.Decimal128); !ok {
+		t.Errorf("expected primitive.Decimal128, got %T", decVal)
+	}
+
+	// String (even 24-hex when typeHint is explicitly string)
+	strVal := resolveIDFilterValue("507f1f77bcf86cd799439011", "string")
+	if s, ok := strVal.(string); !ok || s != "507f1f77bcf86cd799439011" {
+		t.Errorf("expected string preserved when typeHint=string, got %T(%v)", strVal, strVal)
 	}
 }
 
@@ -288,5 +338,92 @@ func TestMongoPseudoSQLRejectsJoinAndGroupBy(t *testing.T) {
 		if _, err := drv.executePseudoSQL(context.Background(), "test", driver.QueryRequest{SQL: q}, time.Now()); err == nil {
 			t.Errorf("expected executePseudoSQL to reject %q", q)
 		}
+	}
+}
+
+func TestRegexLiteralsInParenAndArgParsing(t *testing.T) {
+	s := `db.users.find({ name: /foo(bar,baz)/i }, { _id: 1 })`
+	openIdx := strings.IndexByte(s, '(')
+	closeIdx := findMatchingParen(s, openIdx)
+	if closeIdx != len(s)-1 {
+		t.Fatalf("findMatchingParen = %d, want %d", closeIdx, len(s)-1)
+	}
+
+	args := splitTopLevelArgs(s[openIdx+1 : closeIdx])
+	if len(args) != 2 {
+		t.Fatalf("splitTopLevelArgs got %d args: %v", len(args), args)
+	}
+	if args[0] != `{ name: /foo(bar,baz)/i }` {
+		t.Errorf("args[0] = %q", args[0])
+	}
+	if args[1] != `{ _id: 1 }` {
+		t.Errorf("args[1] = %q", args[1])
+	}
+
+	// Top-level regex argument containing parens and commas, plus division operator
+	rawArgs := `/foo(bar,baz)/i, [/a(1,2)/g, /b(3)/], 10 / 2`
+	parts := splitTopLevelArgs(rawArgs)
+	if len(parts) != 3 {
+		t.Fatalf("splitTopLevelArgs(%q) got %d parts: %v", rawArgs, len(parts), parts)
+	}
+	if parts[0] != `/foo(bar,baz)/i` || parts[1] != `[/a(1,2)/g, /b(3)/]` || parts[2] != `10 / 2` {
+		t.Errorf("unexpected parts: %v", parts)
+	}
+
+	// Unbalanced paren inside regex must not confuse findMatchingParen
+	unbalanced := `find(/unclosed(paren,here/i)`
+	uOpen := strings.IndexByte(unbalanced, '(')
+	uClose := findMatchingParen(unbalanced, uOpen)
+	if uClose != len(unbalanced)-1 {
+		t.Fatalf("findMatchingParen(%q) = %d, want %d", unbalanced, uClose, len(unbalanced)-1)
+	}
+}
+
+func TestAggregateLimitPlusOneHasMore(t *testing.T) {
+	basePipeline := bson.A{bson.D{{Key: "$match", Value: bson.D{{Key: "active", Value: true}}}}}
+	withLimit := prepareAggregatePipeline(basePipeline, 2)
+	if len(withLimit) != 2 {
+		t.Fatalf("expected 2 stages, got %d", len(withLimit))
+	}
+	if len(basePipeline) != 1 {
+		t.Fatalf("prepareAggregatePipeline mutated input pipeline")
+	}
+
+	outPipeline := bson.A{bson.D{{Key: "$out", Value: "target"}}}
+	if got := prepareAggregatePipeline(outPipeline, 2); len(got) != 1 {
+		t.Fatalf("expected $out pipeline not to append $limit, got %d stages", len(got))
+	}
+
+	// 3 docs returned when limit=2 -> 2 docs + HasMore=true
+	curMore, err := mongo.NewCursorFromDocuments([]any{
+		bson.M{"_id": int32(1)},
+		bson.M{"_id": int32(2)},
+		bson.M{"_id": int32(3)},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCursorFromDocuments failed: %v", err)
+	}
+	docs, hasMore, err := readCursorWithLimit(context.Background(), curMore, 2)
+	if err != nil {
+		t.Fatalf("readCursorWithLimit failed: %v", err)
+	}
+	if len(docs) != 2 || !hasMore {
+		t.Errorf("got len=%d hasMore=%v; want len=2 hasMore=true", len(docs), hasMore)
+	}
+
+	// 2 docs returned when limit=2 -> 2 docs + HasMore=false
+	curExact, err := mongo.NewCursorFromDocuments([]any{
+		bson.M{"_id": int32(1)},
+		bson.M{"_id": int32(2)},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCursorFromDocuments failed: %v", err)
+	}
+	docs, hasMore, err = readCursorWithLimit(context.Background(), curExact, 2)
+	if err != nil {
+		t.Fatalf("readCursorWithLimit failed: %v", err)
+	}
+	if len(docs) != 2 || hasMore {
+		t.Errorf("got len=%d hasMore=%v; want len=2 hasMore=false", len(docs), hasMore)
 	}
 }

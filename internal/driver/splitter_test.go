@@ -426,3 +426,40 @@ func TestClickHouseReadOnlyBlocksExternalTableFunctions(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitMSSQLBatches(t *testing.T) {
+	script := `CREATE PROCEDURE dbo.p AS DELETE FROM a; DELETE FROM b;
+GO
+DECLARE @x INT = 1; SELECT @x;
+GO 3
+SELECT '
+GO
+' AS s, [
+GO
+] AS [col];
+/*
+GO
+*/
+-- GO
+SELECT 1;
+GO -- trailing comment`
+
+	got := SplitMSSQLBatches(script)
+	want := []MSSQLBatch{
+		{
+			SQL:    "CREATE PROCEDURE dbo.p AS DELETE FROM a; DELETE FROM b;",
+			Repeat: 1,
+		},
+		{
+			SQL:    "DECLARE @x INT = 1; SELECT @x;",
+			Repeat: 3,
+		},
+		{
+			SQL: "SELECT '\nGO\n' AS s, [\nGO\n] AS [col];\n/*\nGO\n*/\n-- GO\nSELECT 1;",
+			Repeat: 1,
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SplitMSSQLBatches =\n%#v\nwant:\n%#v", got, want)
+	}
+}

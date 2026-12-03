@@ -924,6 +924,41 @@ func lookupPayloadPath(payload map[string]any, path string) (any, bool) {
 	return cur, true
 }
 
+// advanceQuoteOrEscape handles quote state transitions and escaped quotes ('' or \')
+// inside single- or double-quoted literals. It returns the number of bytes consumed
+// (1 or 2) if s[i] is a quote or escape sequence, or 0 otherwise.
+func advanceQuoteOrEscape(s string, i int, inSingle, inDouble *bool) int {
+	ch := s[i]
+	if (*inSingle || *inDouble) && ch == '\\' {
+		if i+1 < len(s) {
+			return 2
+		}
+		return 1
+	}
+	if *inSingle && ch == '\'' {
+		if i+1 < len(s) && s[i+1] == '\'' {
+			return 2
+		}
+		*inSingle = false
+		return 1
+	}
+	if *inDouble && ch == '"' {
+		*inDouble = false
+		return 1
+	}
+	if !*inSingle && !*inDouble {
+		if ch == '\'' {
+			*inSingle = true
+			return 1
+		}
+		if ch == '"' {
+			*inDouble = true
+			return 1
+		}
+	}
+	return 0
+}
+
 func hasBalancedOuterParens(s string) bool {
 	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
 		return false
@@ -931,13 +966,13 @@ func hasBalancedOuterParens(s string) bool {
 	depth := 0
 	inSingle := false
 	inDouble := false
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
+		if step := advanceQuoteOrEscape(s, i, &inSingle, &inDouble); step > 0 {
+			i += step
+			continue
+		}
 		ch := s[i]
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if ch == '"' && !inSingle {
-			inDouble = !inDouble
-		} else if !inSingle && !inDouble {
+		if !inSingle && !inDouble {
 			if ch == '(' {
 				depth++
 			} else if ch == ')' {
@@ -947,6 +982,7 @@ func hasBalancedOuterParens(s string) bool {
 				}
 			}
 		}
+		i++
 	}
 	return depth == 0
 }
@@ -956,18 +992,21 @@ func splitCommaTopLevel(s string) []string {
 	var buf strings.Builder
 	inSingle := false
 	inDouble := false
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
+		if step := advanceQuoteOrEscape(s, i, &inSingle, &inDouble); step > 0 {
+			buf.WriteString(s[i : i+step])
+			i += step
+			continue
+		}
 		ch := s[i]
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if ch == '"' && !inSingle {
-			inDouble = !inDouble
-		} else if ch == ',' && !inSingle && !inDouble {
+		if ch == ',' && !inSingle && !inDouble {
 			parts = append(parts, buf.String())
 			buf.Reset()
+			i++
 			continue
 		}
 		buf.WriteByte(ch)
+		i++
 	}
 	parts = append(parts, buf.String())
 	return parts
@@ -976,7 +1015,22 @@ func splitCommaTopLevel(s string) []string {
 func parseScalarLiteral(rawVal string) any {
 	rawVal = strings.TrimSpace(rawVal)
 	if strings.HasPrefix(rawVal, "'") && strings.HasSuffix(rawVal, "'") && len(rawVal) >= 2 {
-		return strings.ReplaceAll(rawVal[1:len(rawVal)-1], "''", "'")
+		inner := rawVal[1 : len(rawVal)-1]
+		var out strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\'' && i+1 < len(inner) && inner[i+1] == '\'' {
+				out.WriteByte('\'')
+				i++
+				continue
+			}
+			if inner[i] == '\\' && i+1 < len(inner) && (inner[i+1] == '\'' || inner[i+1] == '\\') {
+				out.WriteByte(inner[i+1])
+				i++
+				continue
+			}
+			out.WriteByte(inner[i])
+		}
+		return out.String()
 	}
 	if strings.HasPrefix(rawVal, `"`) && strings.HasSuffix(rawVal, `"`) && len(rawVal) >= 2 {
 		return rawVal[1 : len(rawVal)-1]
@@ -1007,19 +1061,12 @@ func splitKeywordTopLevel(s, kw string) []string {
 
 	i := 0
 	for i < len(s) {
+		if step := advanceQuoteOrEscape(s, i, &inSingle, &inDouble); step > 0 {
+			buf.WriteString(s[i : i+step])
+			i += step
+			continue
+		}
 		ch := s[i]
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			buf.WriteByte(ch)
-			i++
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			buf.WriteByte(ch)
-			i++
-			continue
-		}
 		if !inSingle && !inDouble {
 			if ch == '(' {
 				parenDepth++

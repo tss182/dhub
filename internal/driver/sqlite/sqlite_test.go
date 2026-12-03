@@ -64,6 +64,9 @@ func TestGetTableStructureIndexesAndForeignKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("posts structure: %v", err)
 	}
+	if posts.Columns[0].IsAutoIncr {
+		t.Fatalf("expected posts.id (INTEGER PRIMARY KEY without AUTOINCREMENT) not to be auto-increment")
+	}
 	if len(posts.ForeignKeys) != 1 || posts.ForeignKeys[0].RefTable != "users" || posts.ForeignKeys[0].OnDelete != "CASCADE" {
 		t.Fatalf("unexpected foreign keys: %+v", posts.ForeignKeys)
 	}
@@ -418,5 +421,70 @@ func TestSQLiteBlobRoundTrip(t *testing.T) {
 	}
 	if res.Rows[0][1] != "0xdeadbeef" {
 		t.Fatalf("expected data='0xdeadbeef', got %#v", res.Rows[0][1])
+	}
+}
+
+func TestNewSQLiteDriverWithOptions_NoMkdirAndReadOnlyMissingFile(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist", "subdir")
+	dbPath := filepath.Join(missingDir, "test.db")
+
+	drv, err := NewSQLiteDriverWithOptions(dbPath, false)
+	if err == nil {
+		// Opening may defer until Ping; verify directory was NOT created either way.
+		_ = drv.Close()
+	}
+	if _, statErr := os.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected non-existent parent directory %q not to be created automatically", missingDir)
+	}
+
+	_, err = NewSQLiteDriverWithOptions(dbPath, true)
+	if err == nil || !strings.Contains(err.Error(), "sqlite database file does not exist:") {
+		t.Fatalf("expected missing file error for read-only open, got %v", err)
+	}
+
+	memRO, err := NewSQLiteDriverWithOptions(":memory:", true)
+	if err != nil {
+		t.Fatalf("expected :memory: read-only open to succeed, got %v", err)
+	}
+	_ = memRO.Close()
+}
+
+func TestGetTableStructure_AutoIncrementAndGeneratedColumns(t *testing.T) {
+	drv := newTestDriver(t)
+	ctx := context.Background()
+
+	_, err := drv.Execute(ctx, driver.QueryRequest{SQL: `
+		CREATE TABLE plain_pk (
+			id INTEGER PRIMARY KEY,
+			note TEXT DEFAULT 'AUTOINCREMENT',
+			vcol TEXT GENERATED ALWAYS AS (note || '_v') VIRTUAL,
+			scol TEXT GENERATED ALWAYS AS (note || '_s') STORED
+		);
+		CREATE TABLE auto_pk (
+			"id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+			name TEXT
+		);
+	`})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	plain, err := drv.GetTableStructure(ctx, "main", "main", "plain_pk")
+	if err != nil {
+		t.Fatalf("plain_pk structure: %v", err)
+	}
+	if plain.Columns[0].IsAutoIncr {
+		t.Fatalf("plain INTEGER PRIMARY KEY should not be marked IsAutoIncr even when another column defaults to 'AUTOINCREMENT'")
+	}
+	if plain.Columns[2].ColumnKind != "VIRTUAL" || plain.Columns[3].ColumnKind != "STORED" {
+		t.Fatalf("unexpected generated column kinds: vcol=%q scol=%q", plain.Columns[2].ColumnKind, plain.Columns[3].ColumnKind)
+	}
+
+	auto, err := drv.GetTableStructure(ctx, "main", "main", "auto_pk")
+	if err != nil {
+		t.Fatalf("auto_pk structure: %v", err)
+	}
+	if !auto.Columns[0].IsAutoIncr {
+		t.Fatalf("expected quoted INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT to be marked IsAutoIncr")
 	}
 }

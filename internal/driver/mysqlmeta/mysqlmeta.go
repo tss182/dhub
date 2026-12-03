@@ -7,8 +7,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -194,6 +197,17 @@ func ConvertForWrite(dataType string, v any) (any, error) {
 			if s == "" {
 				return nil, nil
 			}
+			if (strings.HasPrefix(s, "b'") || strings.HasPrefix(s, "B'")) && strings.HasSuffix(s, "'") && len(s) >= 3 {
+				bits := s[2 : len(s)-1]
+				if bits == "" {
+					return nil, fmt.Errorf("BIT value %q must contain at least one binary digit", val)
+				}
+				n, err := strconv.ParseUint(bits, 2, 64)
+				if err != nil {
+					return nil, fmt.Errorf("BIT value %q must be a valid binary literal: %w", val, err)
+				}
+				return n, nil
+			}
 			var n uint64
 			if _, err := fmt.Sscanf(s, "%d", &n); err != nil || fmt.Sprintf("%d", n) != s {
 				return nil, fmt.Errorf("BIT value %q must be a non-negative integer", val)
@@ -225,7 +239,34 @@ func ConvertForWrite(dataType string, v any) (any, error) {
 		}
 		return nil, fmt.Errorf("binary column value must be written as 0x followed by hex digits, got %q", s)
 	}
+	if s, ok, err := MarshalJSONValue(v); ok {
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	return v, nil
+}
+
+// MarshalJSONValue marshals Go map or slice values (excluding []byte) into a JSON string
+// so database/sql drivers and SQL literal formatters handle JSON column payloads cleanly.
+func MarshalJSONValue(v any) (string, bool, error) {
+	if _, ok := v.([]byte); ok {
+		return "", false, nil
+	}
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return "", false, nil
+	}
+	switch rv.Kind() {
+	case reflect.Map, reflect.Slice:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", true, fmt.Errorf("marshal JSON value: %w", err)
+		}
+		return string(b), true, nil
+	}
+	return "", false, nil
 }
 
 // Querier is satisfied by *sql.DB, *sql.Conn and *sql.Tx.
@@ -233,7 +274,7 @@ type Querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// LoadColumnTypes returns column name -> information_schema.data_type for a table.
+// LoadColumnTypes returns lowercase column name -> information_schema.data_type for a table.
 func LoadColumnTypes(ctx context.Context, q Querier, schema, table string) (map[string]string, error) {
 	rows, err := q.QueryContext(ctx,
 		`SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = ? AND table_name = ?`,
@@ -248,20 +289,31 @@ func LoadColumnTypes(ctx context.Context, q Querier, schema, table string) (map[
 		if err := rows.Scan(&name, &dataType); err != nil {
 			return nil, err
 		}
-		types[name] = dataType
+		types[strings.ToLower(name)] = dataType
 	}
 	return types, rows.Err()
 }
 
-// ConvertRow applies ConvertForWrite to every value in m using the table's column types.
-// Columns missing from types (for example when the lookup failed) are left as they are.
+// ConvertRow applies ConvertForWrite to every value in m using case-insensitive column type lookup.
+// Columns missing from types (for example when the lookup failed) still run ConvertForWrite with an empty type.
 func ConvertRow(types map[string]string, m map[string]any) (map[string]any, error) {
-	if len(types) == 0 || len(m) == 0 {
+	if len(m) == 0 {
 		return m, nil
+	}
+	var lowerTypes map[string]string
+	if len(types) > 0 {
+		lowerTypes = make(map[string]string, len(types))
+		for col, dt := range types {
+			lowerTypes[strings.ToLower(col)] = dt
+		}
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		cv, err := ConvertForWrite(types[k], v)
+		dt := types[k]
+		if dt == "" && lowerTypes != nil {
+			dt = lowerTypes[strings.ToLower(k)]
+		}
+		cv, err := ConvertForWrite(dt, v)
 		if err != nil {
 			return nil, fmt.Errorf("column %s: %w", k, err)
 		}

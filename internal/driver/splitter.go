@@ -2,6 +2,7 @@ package driver
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -168,18 +169,25 @@ func parseDollarTag(runes []rune, idx int) ([]rune, bool) {
 }
 
 func parseMSSQLGoLine(runes []rune, lineStart int) (lineEnd int, ok bool) {
+	end, _, ok := parseMSSQLGoLineWithCount(runes, lineStart)
+	return end, ok
+}
+
+func parseMSSQLGoLineWithCount(runes []rune, lineStart int) (lineEnd int, repeat int, ok bool) {
 	n := len(runes)
 	i := lineStart
 	for i < n && (runes[i] == ' ' || runes[i] == '\t') {
 		i++
 	}
 	if i+2 > n || (runes[i] != 'G' && runes[i] != 'g') || (runes[i+1] != 'O' && runes[i+1] != 'o') {
-		return 0, false
+		return 0, 0, false
 	}
 	i += 2
 	if i < n && (isIdentChar(runes[i]) || runes[i] == '.') {
-		return 0, false
+		return 0, 0, false
 	}
+	repeat = 1
+	hasCount := false
 	for i < n && runes[i] != '\n' && runes[i] != '\r' {
 		if runes[i] == ' ' || runes[i] == '\t' {
 			i++
@@ -192,19 +200,184 @@ func parseMSSQLGoLine(runes []rune, lineStart int) (lineEnd int, ok bool) {
 			break
 		}
 		if unicode.IsDigit(runes[i]) {
+			numStart := i
 			for i < n && unicode.IsDigit(runes[i]) {
 				i++
 			}
+			if !hasCount {
+				if v, err := strconv.Atoi(string(runes[numStart:i])); err == nil {
+					repeat = v
+				} else {
+					repeat = 1000
+				}
+				hasCount = true
+			}
 			continue
 		}
-		return 0, false
+		return 0, 0, false
 	}
 	if i < n && runes[i] == '\r' && i+1 < n && runes[i+1] == '\n' {
 		i += 2
 	} else if i < n && (runes[i] == '\n' || runes[i] == '\r') {
 		i++
 	}
-	return i, true
+	return i, repeat, true
+}
+
+// MSSQLBatch represents a single T-SQL batch separated by a standalone GO [count] line.
+type MSSQLBatch struct {
+	SQL    string
+	Repeat int
+}
+
+// SplitMSSQLBatches splits a T-SQL script only on standalone GO [count] lines,
+// honoring single-quoted strings, double-quoted identifiers, [bracket] identifiers,
+// and -- / /* */ comments, without splitting on semicolons.
+func SplitMSSQLBatches(sql string) []MSSQLBatch {
+	var batches []MSSQLBatch
+	var current strings.Builder
+	runes := []rune(sql)
+	n := len(runes)
+
+	var inSingleQuote bool
+	var inDoubleQuote bool
+	var inBracket bool
+	var inLineComment bool
+	var inBlockComment bool
+	atLineStart := true
+
+	for i := 0; i < n; i++ {
+		r := runes[i]
+
+		if atLineStart && !inSingleQuote && !inDoubleQuote && !inBracket && !inLineComment && !inBlockComment {
+			if nextIdx, repeat, ok := parseMSSQLGoLineWithCount(runes, i); ok {
+				if batchSQL := strings.TrimSpace(current.String()); batchSQL != "" {
+					batches = append(batches, MSSQLBatch{
+						SQL:    batchSQL,
+						Repeat: repeat,
+					})
+				}
+				current.Reset()
+				i = nextIdx - 1
+				atLineStart = true
+				continue
+			}
+		}
+
+		if inLineComment {
+			current.WriteRune(r)
+			if r == '\n' {
+				inLineComment = false
+				atLineStart = true
+			} else {
+				atLineStart = false
+			}
+			continue
+		}
+
+		if inBlockComment {
+			current.WriteRune(r)
+			if r == '*' && i+1 < n && runes[i+1] == '/' {
+				current.WriteRune('/')
+				i++
+				inBlockComment = false
+			}
+			atLineStart = (r == '\n')
+			continue
+		}
+
+		if inSingleQuote {
+			current.WriteRune(r)
+			if r == '\'' {
+				if i+1 < n && runes[i+1] == '\'' {
+					current.WriteRune('\'')
+					i++
+				} else {
+					inSingleQuote = false
+				}
+			}
+			atLineStart = (r == '\n')
+			continue
+		}
+
+		if inDoubleQuote {
+			current.WriteRune(r)
+			if r == '"' {
+				if i+1 < n && runes[i+1] == '"' {
+					current.WriteRune('"')
+					i++
+				} else {
+					inDoubleQuote = false
+				}
+			}
+			atLineStart = (r == '\n')
+			continue
+		}
+
+		if inBracket {
+			current.WriteRune(r)
+			if r == ']' {
+				if i+1 < n && runes[i+1] == ']' {
+					current.WriteRune(']')
+					i++
+				} else {
+					inBracket = false
+				}
+			}
+			atLineStart = (r == '\n')
+			continue
+		}
+
+		if r == '-' && i+1 < n && runes[i+1] == '-' {
+			current.WriteRune(r)
+			current.WriteRune('-')
+			i++
+			inLineComment = true
+			atLineStart = false
+			continue
+		}
+
+		if r == '/' && i+1 < n && runes[i+1] == '*' {
+			current.WriteRune(r)
+			current.WriteRune('*')
+			i++
+			inBlockComment = true
+			atLineStart = false
+			continue
+		}
+
+		if r == '\'' {
+			inSingleQuote = true
+			current.WriteRune(r)
+			atLineStart = false
+			continue
+		}
+
+		if r == '"' {
+			inDoubleQuote = true
+			current.WriteRune(r)
+			atLineStart = false
+			continue
+		}
+
+		if r == '[' {
+			inBracket = true
+			current.WriteRune(r)
+			atLineStart = false
+			continue
+		}
+
+		current.WriteRune(r)
+		atLineStart = (r == '\n' || (r == '\r' && (i+1 >= n || runes[i+1] != '\n')))
+	}
+
+	if batchSQL := strings.TrimSpace(current.String()); batchSQL != "" {
+		batches = append(batches, MSSQLBatch{
+			SQL:    batchSQL,
+			Repeat: 1,
+		})
+	}
+	return batches
 }
 
 func parseOracleSlashLine(runes []rune, lineStart int) (lineEnd int, ok bool) {
@@ -1247,11 +1420,15 @@ func SplitHTTPOrSQLStatements(raw string) []string {
 		cur.Reset()
 		hasNonComment = false
 		curIsREST = false
+		inSingle = false
+		inDouble = false
+		braceDepth = 0
+		bracketDepth = 0
 	}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		isCommentLine := trimmed == "" || strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#")
+		isCommentLine := !inSingle && !inDouble && (trimmed == "" || strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#"))
 
 		if !inSingle && !inDouble && braceDepth == 0 && bracketDepth == 0 && hasNonComment {
 			if isHTTPMethodLine(trimmed) || (curIsREST && isSQLStartLine(trimmed)) {
@@ -1284,7 +1461,7 @@ func SplitHTTPOrSQLStatements(raw string) []string {
 				cur.WriteByte(line[i])
 				continue
 			}
-			if ch == '\'' && !inDouble {
+			if ch == '\'' && !inDouble && !curIsREST {
 				inSingle = !inSingle
 			} else if ch == '"' && !inSingle {
 				inDouble = !inDouble

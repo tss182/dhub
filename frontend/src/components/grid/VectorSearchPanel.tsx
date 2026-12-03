@@ -101,6 +101,10 @@ function quotePgIdent(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
 
+function quoteChIdent(ident: string): string {
+  return `\`${ident.replace(/`/g, '``')}\``;
+}
+
 function parseVectorText(raw: string): number[] | number[][] | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -1134,6 +1138,46 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
       return `FT.SEARCH ${tableName} "${prefix}=>[KNN $K @${activeVectorCol} $vec AS score]" PARAMS 4 K ${k} vec '${vecJson}' SORTBY score ASC LIMIT 0 ${k} DIALECT 2`;
     }
 
+    if (driver === 'clickhouse') {
+      const chDb = database || (schema && schema !== 'main' ? schema : '');
+      const qualifiedTbl = chDb
+        ? `${quoteChIdent(chDb)}.${quoteChIdent(tableName)}`
+        : quoteChIdent(tableName);
+      const colQ = quoteChIdent(activeVectorCol);
+
+      const distExpr =
+        metric === 'l2'
+          ? `L2Distance(${colQ}, ${vecJson})`
+          : metric === 'ip'
+          ? `dotProduct(${colQ}, ${vecJson})`
+          : `cosineDistance(${colQ}, ${vecJson})`;
+
+      const scoreExpr =
+        metric === 'l2'
+          ? `${distExpr} AS distance`
+          : metric === 'ip'
+          ? `${distExpr} AS score`
+          : `1 - ${distExpr} AS score`;
+
+      const orderDir = metric === 'ip' ? 'DESC' : 'ASC';
+
+      const whereParts: string[] = [];
+      if (filter) {
+        whereParts.push(`(${filter.replace(/^where\s+/i, '')})`);
+      }
+      if (threshold !== null) {
+        if (metric === 'l2') {
+          whereParts.push(`${distExpr} <= ${threshold}`);
+        } else if (metric === 'ip') {
+          whereParts.push(`${distExpr} >= ${threshold}`);
+        } else {
+          whereParts.push(`${distExpr} <= ${Number((1 - threshold).toFixed(6))}`);
+        }
+      }
+      const whereSql = whereParts.length > 0 ? `\nWHERE ${whereParts.join(' AND ')}` : '';
+      return `SELECT *, ${scoreExpr}\nFROM ${qualifiedTbl}${whereSql}\nORDER BY ${distExpr} ${orderDir}\nLIMIT ${k};`;
+    }
+
     // PostgreSQL (pgvector 0.7 / 0.8+: vector, halfvec, sparsevec, bit, 2-stage, hybrid RRF, by_row)
     const qualifiedTbl =
       schema && schema !== 'main'
@@ -1810,6 +1854,22 @@ export const VectorSearchPanel: React.FC<VectorSearchPanelProps> = ({
                 className="w-20 rounded bg-[#101115] border border-[#272932] px-2 py-1 text-[11px] text-zinc-200 focus:border-violet-500 focus:outline-none tabular-nums"
               />
             </div>
+
+            {/* Distance Metric (for ClickHouse) */}
+            {driver === 'clickhouse' && (
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] text-zinc-500">Metric:</span>
+                <select
+                  value={metric === 'l2' || metric === 'ip' ? metric : 'cosine'}
+                  onChange={(e) => setMetric(e.target.value as VectorDistanceMetric)}
+                  className="rounded bg-[#101115] border border-[#272932] px-2 py-1 text-[11px] text-zinc-200 focus:border-violet-500 focus:outline-none"
+                >
+                  <option value="cosine">Cosine (cosineDistance)</option>
+                  <option value="l2">L2 (L2Distance)</option>
+                  <option value="ip">Inner Product (dotProduct)</option>
+                </select>
+              </div>
+            )}
 
             {/* Distance Metric (for pgvector) */}
             {driver === 'postgres' && (

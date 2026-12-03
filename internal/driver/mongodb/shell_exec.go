@@ -717,17 +717,19 @@ func (m *MongoDBDriver) executeCollMethod(ctx context.Context, dbName, collName 
 				return m.executeExplain(ctx, dbName, collName, target, verb, req.ExecutionID, start)
 			}
 		}
+		limitVal := int64(req.Limit)
+		execPipeline := prepareAggregatePipeline(pipeline, limitVal)
 		aggOpts := options.Aggregate().SetAllowDiskUse(true)
-		cur, err := coll.Aggregate(ctx, pipeline, aggOpts)
+		cur, err := coll.Aggregate(ctx, execPipeline, aggOpts)
 		if err != nil {
 			return nil, err
 		}
 		defer cur.Close(ctx)
-		var docs []bson.M
-		if err := cur.All(ctx, &docs); err != nil {
+		docs, hasMore, err := readCursorWithLimit(ctx, cur, limitVal)
+		if err != nil {
 			return nil, err
 		}
-		qr := docsToQueryResult(docs, time.Since(start), false)
+		qr := docsToQueryResult(docs, time.Since(start), hasMore)
 		qr.ExecutionID = req.ExecutionID
 		qr.SourceSchema = dbName
 		qr.SourceTable = collName
@@ -1276,6 +1278,60 @@ func (m *MongoDBDriver) executeCollMethod(ctx context.Context, dbName, collName 
 	default:
 		return nil, fmt.Errorf("unsupported MongoDB collection method: %s", primary.name)
 	}
+}
+
+func prepareAggregatePipeline(pipeline bson.A, limit int64) bson.A {
+	if limit <= 0 || hasTerminalAggregateWriteStage(pipeline) {
+		return pipeline
+	}
+	out := make(bson.A, len(pipeline)+1)
+	copy(out, pipeline)
+	out[len(pipeline)] = bson.D{{Key: "$limit", Value: limit + 1}}
+	return out
+}
+
+func hasTerminalAggregateWriteStage(pipeline bson.A) bool {
+	if len(pipeline) == 0 {
+		return false
+	}
+	last := pipeline[len(pipeline)-1]
+	switch stage := last.(type) {
+	case bson.D:
+		for _, elem := range stage {
+			if elem.Key == "$out" || elem.Key == "$merge" {
+				return true
+			}
+		}
+	case bson.M:
+		_, hasOut := stage["$out"]
+		_, hasMerge := stage["$merge"]
+		return hasOut || hasMerge
+	case map[string]any:
+		_, hasOut := stage["$out"]
+		_, hasMerge := stage["$merge"]
+		return hasOut || hasMerge
+	}
+	return false
+}
+
+func readCursorWithLimit(ctx context.Context, cur *mongo.Cursor, limit int64) ([]bson.M, bool, error) {
+	var docs []bson.M
+	hasMore := false
+	for cur.Next(ctx) {
+		if limit > 0 && int64(len(docs)) >= limit {
+			hasMore = true
+			break
+		}
+		var d bson.M
+		if err := cur.Decode(&d); err != nil {
+			return nil, false, err
+		}
+		docs = append(docs, d)
+	}
+	if err := cur.Err(); err != nil {
+		return nil, false, err
+	}
+	return docs, hasMore, nil
 }
 
 func singleValueResult(execID, dbName, colName string, val any, dataType string, start time.Time) *driver.QueryResult {

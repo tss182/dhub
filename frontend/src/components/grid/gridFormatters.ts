@@ -93,11 +93,25 @@ export function getColumnInputType(dataType?: string, driver?: string): 'date' |
   ) {
     return 'text';
   }
-  const { baseType } = parseColumnTypeDetails(unwrapped);
+  const { baseType, size } = parseColumnTypeDetails(unwrapped);
   const upper = baseType.toUpperCase();
 
   // MongoDB Date/Timestamp must remain text to preserve RFC3339Nano milliseconds, Z, and Timestamp(t, i)
   if (drv === 'mongodb' && (upper === 'DATE' || upper === 'TIMESTAMP')) {
+    return 'text';
+  }
+  // MySQL/MariaDB TIME ranges -838:59:59..838:59:59 (rejected by <input type="time">)
+  // and DATETIME(n)/TIMESTAMP(n) with fractional precision (1..6) would be truncated by <input type="datetime-local">
+  if (drv === 'mysql' || drv === 'mariadb') {
+    if (upper === 'TIME') {
+      return 'text';
+    }
+    if ((upper === 'DATETIME' || upper === 'TIMESTAMP') && size && /^[1-6]$/.test(size)) {
+      return 'text';
+    }
+  }
+  // ClickHouse DateTime64 preserves sub-second precision
+  if (drv === 'clickhouse' && /\bDATETIME64\b/.test(upperRaw)) {
     return 'text';
   }
   // Oracle DATE always includes HH24:MI:SS

@@ -197,3 +197,132 @@ func TestPreviewWhere(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestApply_CaseInsensitiveLookup_BitLiteral_And_JSON(t *testing.T) {
+	f := &fakeDB{types: map[string]string{"ID": "binary", "Flag": "bit", "Meta": "json"}}
+	_, err := Apply(context.Background(), newDB(t, f), quote, "db", "t", []drv.RowChange{
+		{
+			Type:       "update",
+			PrimaryKey: map[string]any{"id": "0x0a0b"},
+			Changes:    map[string]any{"flag": "b'1010'", "meta": map[string]any{"k": "v"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := f.args[len(f.args)-1]
+	if len(args) != 3 {
+		t.Fatalf("expected 3 args, got %d: %#v", len(args), args)
+	}
+	if args[0] != int64(10) {
+		t.Errorf("expected BIT b'1010' -> int64(10), got %T(%#v)", args[0], args[0])
+	}
+	if args[1] != `{"k":"v"}` {
+		t.Errorf("expected marshaled JSON string, got %#v", args[1])
+	}
+	if b, ok := args[2].([]byte); !ok || len(b) != 2 || b[0] != 0x0a || b[1] != 0x0b {
+		t.Errorf("expected binary key 0a0b, got %#v", args[2])
+	}
+}
+
+func TestFormatSQLVal_JSONComposite(t *testing.T) {
+	if got := FormatSQLVal(map[string]any{"a": 1}); got != `'{"a":1}'` {
+		t.Errorf("FormatSQLVal(map) = %q, want %q", got, `'{"a":1}'`)
+	}
+	if got := FormatSQLVal([]any{"x", 2}); got != `'["x",2]'` {
+		t.Errorf("FormatSQLVal(slice) = %q, want %q", got, `'["x",2]'`)
+	}
+}
+
+func TestInsertBatchSize(t *testing.T) {
+	cases := []struct {
+		numCols int
+		want    int
+	}{
+		{0, 1},
+		{1, maxPlaceholdersPerBatch},
+		{200, maxPlaceholdersPerBatch / 200},
+		{maxPlaceholdersPerBatch, 1},
+		{maxPlaceholdersPerBatch + 5000, 1},
+	}
+	for _, tc := range cases {
+		if got := insertBatchSize(tc.numCols); got != tc.want {
+			t.Errorf("insertBatchSize(%d) = %d, want %d", tc.numCols, got, tc.want)
+		}
+	}
+}
+
+func TestApply_BatchesInsertsWithPlaceholderCap(t *testing.T) {
+	const numCols = 200
+	const numRows = 500
+
+	changes := make([]drv.RowChange, numRows)
+	for r := 0; r < numRows; r++ {
+		row := make(map[string]any, numCols)
+		for c := 0; c < numCols; c++ {
+			row[fmt.Sprintf("c%03d", c)] = r*numCols + c
+		}
+		changes[r] = drv.RowChange{Type: "insert", Changes: row}
+	}
+
+	f := &fakeDB{}
+	if _, err := Apply(context.Background(), newDB(t, f), quote, "db", "wide_t", changes); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if f.commit != 1 {
+		t.Fatalf("commit = %d, want 1", f.commit)
+	}
+
+	var insertBatches [][]driver.Value
+	for i, q := range f.log {
+		if strings.HasPrefix(q, "INSERT INTO") {
+			insertBatches = append(insertBatches, f.args[i])
+		}
+	}
+
+	wantBatches := 2 // 300 rows (60000 placeholders) + 200 rows (40000 placeholders)
+	if len(insertBatches) != wantBatches {
+		t.Fatalf("got %d INSERT batches, want %d", len(insertBatches), wantBatches)
+	}
+
+	totalArgs := 0
+	for i, batchArgs := range insertBatches {
+		if len(batchArgs) > maxPlaceholdersPerBatch {
+			t.Errorf("batch %d has %d placeholders, exceeds cap %d", i, len(batchArgs), maxPlaceholdersPerBatch)
+		}
+		if len(batchArgs)%numCols != 0 {
+			t.Errorf("batch %d arg count %d is not a multiple of %d", i, len(batchArgs), numCols)
+		}
+		totalArgs += len(batchArgs)
+	}
+	if totalArgs != numCols*numRows {
+		t.Errorf("total bind args = %d, want %d", totalArgs, numCols*numRows)
+	}
+}
+
+func TestApply_SplitsNonHomogeneousInsertBatches(t *testing.T) {
+	f := &fakeDB{}
+	changes := []drv.RowChange{
+		{Type: "insert", Changes: map[string]any{"a": 1, "b": 2}},
+		{Type: "insert", Changes: map[string]any{"a": 3, "b": 4}},
+		{Type: "insert", Changes: map[string]any{"a": 5}},
+		{Type: "insert", Changes: map[string]any{"a": 6, "b": 7}},
+	}
+	if _, err := Apply(context.Background(), newDB(t, f), quote, "db", "t", changes); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	var inserts []string
+	for _, q := range f.log {
+		if strings.HasPrefix(q, "INSERT INTO") {
+			inserts = append(inserts, q)
+		}
+	}
+	if len(inserts) != 3 {
+		t.Fatalf("got %d INSERT statements, want 3: %v", len(inserts), inserts)
+	}
+	want0 := "INSERT INTO `db`.`t` (`a`, `b`) VALUES (?, ?), (?, ?)"
+	if inserts[0] != want0 {
+		t.Errorf("inserts[0] = %q, want %q", inserts[0], want0)
+	}
+}

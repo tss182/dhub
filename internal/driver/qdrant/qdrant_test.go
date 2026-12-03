@@ -623,3 +623,70 @@ func TestQdrantNestedPayloadAndReadOnly(t *testing.T) {
 		t.Fatalf("expected ApplyChanges to fail when readOnly=true")
 	}
 }
+
+func TestQdrantWhereStringLiteralsWithLogicalKeywords(t *testing.T) {
+	fAnd, err := parseSimpleWhereToFilter(`title = 'a AND b'`)
+	if err != nil {
+		t.Fatalf("title = 'a AND b' failed: %v", err)
+	}
+	mustAnd, ok := fAnd["must"].([]map[string]any)
+	if !ok || len(mustAnd) != 1 {
+		t.Fatalf("expected 1 must condition, got %#v", fAnd)
+	}
+	if matchMap, ok := mustAnd[0]["match"].(map[string]any); !ok || matchMap["value"] != "a AND b" {
+		t.Fatalf("expected match value 'a AND b', got %#v", mustAnd[0])
+	}
+
+	fOr, err := parseSimpleWhereToFilter(`note = 'x OR y'`)
+	if err != nil {
+		t.Fatalf("note = 'x OR y' failed: %v", err)
+	}
+	if _, hasShould := fOr["should"]; hasShould {
+		t.Fatalf("did not expect 'should' branch for quoted OR: %#v", fOr)
+	}
+	mustOr, ok := fOr["must"].([]map[string]any)
+	if !ok || len(mustOr) != 1 {
+		t.Fatalf("expected 1 must condition, got %#v", fOr)
+	}
+	if matchMap, ok := mustOr[0]["match"].(map[string]any); !ok || matchMap["value"] != "x OR y" {
+		t.Fatalf("expected match value 'x OR y', got %#v", mustOr[0])
+	}
+
+	// Escaped quotes ('' and \') inside single-quoted literals should not split AND/OR or break balanced parens
+	fEscSingle, err := parseSimpleWhereToFilter(`title = 'it''s AND fine' AND status = 'ok'`)
+	if err != nil {
+		t.Fatalf("escaped '' WHERE failed: %v", err)
+	}
+	mustEsc, ok := fEscSingle["must"].([]map[string]any)
+	if !ok || len(mustEsc) != 2 {
+		t.Fatalf("expected 2 must conditions, got %#v", fEscSingle)
+	}
+	if matchMap, ok := mustEsc[0]["match"].(map[string]any); !ok || matchMap["value"] != "it's AND fine" {
+		t.Fatalf("expected unescaped value \"it's AND fine\", got %#v", mustEsc[0])
+	}
+
+	fEscBackslash, err := parseSimpleWhereToFilter(`note = 'it\'s OR fine' OR status = 'err'`)
+	if err != nil {
+		t.Fatalf("escaped \\' WHERE failed: %v", err)
+	}
+	shouldEsc, ok := fEscBackslash["should"].([]map[string]any)
+	if !ok || len(shouldEsc) != 2 {
+		t.Fatalf("expected 2 should branches, got %#v", fEscBackslash)
+	}
+	bEsc, _ := json.Marshal(shouldEsc[0])
+	if !strings.Contains(string(bEsc), `"value":"it's OR fine"`) {
+		t.Fatalf("expected unescaped value \"it's OR fine\", got %s", string(bEsc))
+	}
+
+	fParensEsc, err := parseSimpleWhereToFilter(`(title = 'a\' ) AND b')`)
+	if err != nil {
+		t.Fatalf("balanced parens with escaped quote failed: %v", err)
+	}
+	mustParens, ok := fParensEsc["must"].([]map[string]any)
+	if !ok || len(mustParens) != 1 {
+		t.Fatalf("expected 1 must condition, got %#v", fParensEsc)
+	}
+	if matchMap, ok := mustParens[0]["match"].(map[string]any); !ok || matchMap["value"] != "a' ) AND b" {
+		t.Fatalf("expected match value \"a' ) AND b\", got %#v", mustParens[0])
+	}
+}

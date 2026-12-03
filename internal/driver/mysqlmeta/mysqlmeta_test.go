@@ -127,6 +127,24 @@ func TestConvertForWrite(t *testing.T) {
 	if got, _ := ConvertForWrite("bit", "5"); got != uint64(5) {
 		t.Errorf("BIT string = %#v", got)
 	}
+	if got, err := ConvertForWrite("bit", "b'101'"); err != nil || got != uint64(5) {
+		t.Errorf("BIT b'101' = %#v, %v", got, err)
+	}
+	if got, err := ConvertForWrite("bit", "B'00001111'"); err != nil || got != uint64(15) {
+		t.Errorf("BIT B'00001111' = %#v, %v", got, err)
+	}
+	if _, err := ConvertForWrite("bit", "b'102'"); err == nil {
+		t.Error("invalid binary digit in BIT literal must be rejected")
+	}
+	if _, err := ConvertForWrite("bit", "b''"); err == nil {
+		t.Error("empty BIT literal must be rejected")
+	}
+	if got, err := ConvertForWrite("json", map[string]any{"a": 1}); err != nil || got != `{"a":1}` {
+		t.Errorf("JSON map = %#v, %v", got, err)
+	}
+	if got, err := ConvertForWrite("", []any{"x", 2}); err != nil || got != `["x",2]` {
+		t.Errorf("slice JSON = %#v, %v", got, err)
+	}
 	if got, _ := ConvertForWrite("bit", float64(1)); got != uint64(1) {
 		t.Errorf("BIT number = %#v", got)
 	}
@@ -156,6 +174,16 @@ func TestConvertRow(t *testing.T) {
 	same, _ := ConvertRow(nil, map[string]any{"id": "0x0a"})
 	if same["id"] != "0x0a" {
 		t.Errorf("without type info values must pass through: %#v", same)
+	}
+	ciOut, err := ConvertRow(
+		map[string]string{"ID": "binary", "Flag": "bit"},
+		map[string]any{"id": "0x0a", "FLAG": "b'101'"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ciOut["id"].([]byte), []byte{0x0a}) || ciOut["FLAG"] != uint64(5) {
+		t.Errorf("case-insensitive ConvertRow failed: %#v", ciOut)
 	}
 }
 

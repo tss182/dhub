@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"dhub/internal/driver"
+	"dhub/internal/driver/mysqlmeta"
 	"dhub/internal/driver/sqlfmt"
 )
 
@@ -20,6 +21,9 @@ func sortedMapKeys(m map[string]any) []string {
 
 // FormatSQLVal formats a Go value as a MySQL/MariaDB SQL literal for DML previews.
 func FormatSQLVal(v any) string {
+	if s, ok, err := mysqlmeta.MarshalJSONValue(v); ok && err == nil {
+		return sqlfmt.MySQLValue(s)
+	}
 	return sqlfmt.MySQLValue(v)
 }
 

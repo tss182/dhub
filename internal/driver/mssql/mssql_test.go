@@ -1,8 +1,10 @@
 package mssql
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"dhub/internal/driver"
 )
@@ -125,5 +127,78 @@ func TestGenerateDMLPreview(t *testing.T) {
 
 	if !strings.HasPrefix(stmts[2], "DELETE FROM [dbo].[users] WHERE [id] = 2") {
 		t.Errorf("statement 2 mismatch: %s", stmts[2])
+	}
+}
+
+func TestCoerceMSSQLBindValue(t *testing.T) {
+	if got, err := coerceMSSQLBindValue("varbinary", nil); err != nil || got != nil {
+		t.Fatalf("nil value = (%#v, %v); want (nil, nil)", got, err)
+	}
+	if got, err := coerceMSSQLBindValue("int", 42); err != nil || got != 42 {
+		t.Fatalf("non-string value = (%#v, %v); want (42, nil)", got, err)
+	}
+
+	for _, colType := range []string{"binary", "binary(16)", "varbinary", "varbinary(max)", "image"} {
+		b, err := coerceMSSQLBindValue(colType, "0xdeadbeef")
+		if err != nil {
+			t.Fatalf("%s hex failed: %v", colType, err)
+		}
+		if !bytes.Equal(b.([]byte), []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("%s unexpected bytes: %x", colType, b)
+		}
+
+		upper, err := coerceMSSQLBindValue(colType, "0XCAFE")
+		if err != nil {
+			t.Fatalf("%s uppercase hex failed: %v", colType, err)
+		}
+		if !bytes.Equal(upper.([]byte), []byte{0xca, 0xfe}) {
+			t.Fatalf("%s unexpected uppercase bytes: %x", colType, upper)
+		}
+
+		if _, err := coerceMSSQLBindValue(colType, "0xzzzz"); err == nil {
+			t.Fatalf("%s expected error for invalid hex literal", colType)
+		}
+	}
+
+	dt, err := coerceMSSQLBindValue("date", "2026-12-02")
+	if err != nil {
+		t.Fatalf("date parse failed: %v", err)
+	}
+	if parsed, ok := dt.(time.Time); !ok || parsed.Year() != 2026 || parsed.Month() != time.December || parsed.Day() != 2 {
+		t.Fatalf("unexpected parsed date: %#v", dt)
+	}
+
+	for _, colType := range []string{"datetime", "datetime2", "datetime2(7)", "smalldatetime"} {
+		v, err := coerceMSSQLBindValue(colType, "2026-12-02 15:04:05")
+		if err != nil {
+			t.Fatalf("%s parse failed: %v", colType, err)
+		}
+		if parsed, ok := v.(time.Time); !ok || parsed.Hour() != 15 || parsed.Minute() != 4 || parsed.Second() != 5 {
+			t.Fatalf("%s unexpected parsed time: %#v", colType, v)
+		}
+	}
+
+	tz, err := coerceMSSQLBindValue("datetimeoffset", "2026-12-02 07:30:00.123+07:00")
+	if err != nil {
+		t.Fatalf("datetimeoffset parse failed: %v", err)
+	}
+	if parsed, ok := tz.(time.Time); !ok || parsed.Nanosecond() != 123000000 {
+		t.Fatalf("unexpected parsed datetimeoffset: %#v", tz)
+	}
+
+	tzSpace, err := coerceMSSQLBindValue("datetimeoffset(7)", "2026-12-02 07:30:00.123 +07:00")
+	if err != nil {
+		t.Fatalf("datetimeoffset with space parse failed: %v", err)
+	}
+	if parsed, ok := tzSpace.(time.Time); !ok || parsed.Nanosecond() != 123000000 {
+		t.Fatalf("unexpected parsed datetimeoffset with space: %#v", tzSpace)
+	}
+
+	if empty, err := coerceMSSQLBindValue("datetime2", "   "); err != nil || empty != nil {
+		t.Fatalf("empty datetime2 = (%#v, %v); want (nil, nil)", empty, err)
+	}
+
+	if plain, err := coerceMSSQLBindValue("nvarchar(255)", "0xdeadbeef"); err != nil || plain != "0xdeadbeef" {
+		t.Fatalf("nvarchar should not decode hex: (%#v, %v)", plain, err)
 	}
 }

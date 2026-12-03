@@ -897,6 +897,18 @@ func (s *SchemaService) backupDatabaseNativeSQL(
 			_ = writeStr(fmt.Sprintf("-- Dumping data for table %s\n", quotedTable))
 
 			querySQL := fmt.Sprintf("SELECT * FROM %s", qualifiedTable)
+			if tStruct != nil && len(tStruct.PrimaryKeys) > 0 {
+				orderCols := make([]string, 0, len(tStruct.PrimaryKeys))
+				for _, pk := range tStruct.PrimaryKeys {
+					pk = strings.TrimSpace(pk)
+					if pk != "" {
+						orderCols = append(orderCols, quoteIdentifier(driverLower, pk))
+					}
+				}
+				if len(orderCols) > 0 {
+					querySQL += " ORDER BY " + strings.Join(orderCols, ", ")
+				}
+			}
 			offset := 0
 			identityInsertEnabled := false
 			var colHeader string
@@ -1186,6 +1198,45 @@ func splitSQLStatementsForRestore(script, driverType string) []string {
 // streamSQLStatements reads a SQL script incrementally from r and invokes onStmt for each statement,
 // keeping memory usage bounded to a single statement regardless of total file size.
 func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string, bytesRead int64) error) error {
+	if strings.EqualFold(driverType, "mssql") || strings.EqualFold(driverType, "sqlserver") {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		totalLen := int64(len(data))
+		batches := driver.SplitMSSQLBatches(string(data))
+		for i, batch := range batches {
+			repeat := batch.Repeat
+			if repeat <= 0 {
+				repeat = 1
+			}
+			approxBytes := totalLen * int64(i+1) / int64(len(batches))
+			for rep := 0; rep < repeat; rep++ {
+				if err := onStmt(batch.SQL, approxBytes); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if strings.EqualFold(driverType, "oracle") {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		totalLen := int64(len(data))
+		stmts := driver.SplitStatementsForDialect(string(data), "oracle")
+		for i, stmt := range stmts {
+			approxBytes := totalLen * int64(i+1) / int64(len(stmts))
+			if err := onStmt(stmt, approxBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	isMySQLFamily := strings.EqualFold(driverType, "mysql") || strings.EqualFold(driverType, "mariadb")
 	br := bufio.NewReaderSize(r, 64*1024)
 	var buf strings.Builder
 	delimiter := ";"
@@ -1315,7 +1366,13 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 
 		if inDoubleQuote {
 			buf.WriteByte(ch)
-			if ch == '"' {
+			if ch == '\\' && isMySQLFamily {
+				if nb, neof, nerr := readByte(); nerr != nil {
+					return nerr
+				} else if !neof {
+					buf.WriteByte(nb)
+				}
+			} else if ch == '"' {
 				if p := peekBytes(1); len(p) == 1 && p[0] == '"' {
 					nb, _, _ := readByte()
 					buf.WriteByte(nb)
@@ -1346,10 +1403,22 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 			}
 		}
 
-		// Block comment /* ... */ (preserve MySQL conditional comments /*! ... */)
+		// Line comment # (MySQL / MariaDB)
+		if ch == '#' && isMySQLFamily {
+			inLineComment = true
+			atLineStart = false
+			continue
+		}
+
+		// Block comment /* ... */ (preserve MySQL conditional comments /*! ... */ and MariaDB /*M! ... */)
 		if ch == '/' {
-			if p := peekBytes(2); len(p) >= 1 && p[0] == '*' {
+			if p := peekBytes(3); len(p) >= 1 && p[0] == '*' {
 				if len(p) >= 2 && p[1] == '!' {
+					buf.WriteByte(ch)
+					atLineStart = false
+					continue
+				}
+				if isMySQLFamily && len(p) >= 3 && (p[1] == 'M' || p[1] == 'm') && p[2] == '!' {
 					buf.WriteByte(ch)
 					atLineStart = false
 					continue
@@ -1384,25 +1453,6 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 						return lErr
 					}
 					if strings.EqualFold(strings.TrimSpace(line), "GO") {
-						if err := flushStmt(); err != nil {
-							return err
-						}
-						atLineStart = true
-						continue
-					}
-					buf.WriteString(line)
-					buf.WriteByte('\n')
-					atLineStart = true
-					continue
-				}
-			}
-			if ch == '/' && strings.EqualFold(driverType, "oracle") {
-				if p := peekBytes(1); len(p) == 0 || p[0] == '\r' || p[0] == '\n' || p[0] == ' ' || p[0] == '\t' {
-					line, lErr := consumeLine(ch)
-					if lErr != nil {
-						return lErr
-					}
-					if strings.TrimSpace(line) == "/" {
 						if err := flushStmt(); err != nil {
 							return err
 						}
@@ -1463,11 +1513,6 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 		}
 
 		if delimiter != "" && ch == delimiter[0] {
-			if strings.EqualFold(driverType, "oracle") && delimiter == ";" && isOraclePLSQLBlock(buf.String()) {
-				buf.WriteByte(ch)
-				atLineStart = false
-				continue
-			}
 			matched := true
 			if len(delimiter) > 1 {
 				p := peekBytes(len(delimiter) - 1)
@@ -1492,27 +1537,4 @@ func streamSQLStatements(r io.Reader, driverType string, onStmt func(stmt string
 	}
 
 	return flushStmt()
-}
-
-func isOraclePLSQLBlock(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return false
-	}
-	upper := strings.ToUpper(trimmed)
-	for _, prefix := range []string{"BEGIN", "DECLARE"} {
-		if strings.HasPrefix(upper, prefix) && (len(upper) == len(prefix) || upper[len(prefix)] == ' ' || upper[len(prefix)] == '\t' || upper[len(prefix)] == '\r' || upper[len(prefix)] == '\n') {
-			return true
-		}
-	}
-	if strings.HasPrefix(upper, "CREATE") {
-		fields := strings.Fields(upper)
-		for i := 1; i < len(fields) && i <= 4; i++ {
-			switch fields[i] {
-			case "PROCEDURE", "FUNCTION", "TRIGGER", "PACKAGE", "TYPE":
-				return true
-			}
-		}
-	}
-	return false
 }

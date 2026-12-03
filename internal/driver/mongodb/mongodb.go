@@ -2,10 +2,12 @@ package mongodb
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -607,7 +609,7 @@ func (m *MongoDBDriver) GenerateDMLPreview(database, schema, table string, chang
 					if v == nil || v == "" {
 						continue
 					}
-					doc = append(doc, bson.E{Key: k, Value: parseID(v)})
+					doc = append(doc, bson.E{Key: k, Value: resolveIDFilterValue(v, "")})
 				} else {
 					doc = append(doc, bson.E{Key: k, Value: coerceValueForBson(v, "")})
 				}
@@ -617,7 +619,7 @@ func (m *MongoDBDriver) GenerateDMLPreview(database, schema, table string, chang
 		case "update":
 			filterDoc := make(bson.D, 0, len(c.PrimaryKey))
 			for k, v := range c.PrimaryKey {
-				filterDoc = append(filterDoc, bson.E{Key: k, Value: parseID(v)})
+				filterDoc = append(filterDoc, bson.E{Key: k, Value: resolveIDFilterValue(v, "")})
 			}
 			setDoc := make(bson.D, 0)
 			for k, v := range c.Changes {
@@ -637,13 +639,105 @@ func (m *MongoDBDriver) GenerateDMLPreview(database, schema, table string, chang
 		case "delete":
 			filterDoc := make(bson.D, 0, len(c.PrimaryKey))
 			for k, v := range c.PrimaryKey {
-				filterDoc = append(filterDoc, bson.E{Key: k, Value: parseID(v)})
+				filterDoc = append(filterDoc, bson.E{Key: k, Value: resolveIDFilterValue(v, "")})
 			}
 			statements = append(statements, fmt.Sprintf("%s.deleteOne(%s);", collRef, formatShellOrderedDoc(filterDoc)))
 		}
 	}
 
 	return statements, nil
+}
+
+func parseUUIDToBinary(s string) (primitive.Binary, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(cleaned) != 32 {
+		return primitive.Binary{}, false
+	}
+	b, err := hex.DecodeString(cleaned)
+	if err != nil || len(b) != 16 {
+		return primitive.Binary{}, false
+	}
+	return primitive.Binary{Subtype: 4, Data: b}, true
+}
+
+// resolveIDFilterValue preserves lossless BSON _id types (ObjectId, UUID, Int64, Decimal128, string)
+// when constructing filter documents from serialized grid/API primary key values.
+func resolveIDFilterValue(raw any, typeHint string) any {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case primitive.ObjectID, primitive.Decimal128, primitive.Binary, int64, int32:
+		return v
+	case float64:
+		switch strings.ToLower(strings.TrimSpace(typeHint)) {
+		case "long", "int64":
+			return int64(v)
+		case "int", "int32":
+			return int32(v)
+		case "decimal", "decimal128":
+			if dec, err := primitive.ParseDecimal128(strconv.FormatFloat(v, 'f', -1, 64)); err == nil {
+				return dec
+			}
+		}
+		return v
+	case map[string]any:
+		if uuidStr, ok := v["$uuid"].(string); ok {
+			if bin, ok := parseUUIDToBinary(uuidStr); ok {
+				return bin
+			}
+		}
+		return coerceMapForBson(v)
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "UUID(") && strings.HasSuffix(trimmed, ")") {
+			inner := strings.Trim(strings.TrimSpace(trimmed[len("UUID("):len(trimmed)-1]), `"'`)
+			if bin, ok := parseUUIDToBinary(inner); ok {
+				return bin
+			}
+		}
+		if strings.HasPrefix(trimmed, "NumberLong(") && strings.HasSuffix(trimmed, ")") {
+			inner := strings.Trim(strings.TrimSpace(trimmed[len("NumberLong("):len(trimmed)-1]), `"'`)
+			if n, err := strconv.ParseInt(inner, 10, 64); err == nil {
+				return n
+			}
+		}
+		if strings.HasPrefix(trimmed, "NumberDecimal(") && strings.HasSuffix(trimmed, ")") {
+			inner := strings.Trim(strings.TrimSpace(trimmed[len("NumberDecimal("):len(trimmed)-1]), `"'`)
+			if dec, err := primitive.ParseDecimal128(inner); err == nil {
+				return dec
+			}
+		}
+
+		switch strings.ToLower(strings.TrimSpace(typeHint)) {
+		case "string":
+			return v
+		case "uuid":
+			if bin, ok := parseUUIDToBinary(trimmed); ok {
+				return bin
+			}
+			return v
+		case "long", "int64":
+			if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				return n
+			}
+			return v
+		case "int", "int32":
+			if n, err := strconv.ParseInt(trimmed, 10, 32); err == nil {
+				return int32(n)
+			}
+			return v
+		case "decimal", "decimal128":
+			if dec, err := primitive.ParseDecimal128(trimmed); err == nil {
+				return dec
+			}
+			return v
+		default:
+			return parseID(v)
+		}
+	default:
+		return parseID(v)
+	}
 }
 
 func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, table string, changes []driver.RowChange) (int64, error) {
@@ -665,6 +759,8 @@ func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, tabl
 	}
 
 	var writeModels []mongo.WriteModel
+	var expectedUpdates int64
+	var expectedDeletes int64
 	for _, c := range changes {
 		switch c.Type {
 		case "insert":
@@ -674,7 +770,7 @@ func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, tabl
 					if v == nil || v == "" {
 						continue
 					}
-					doc[k] = parseID(v)
+					doc[k] = resolveIDFilterValue(v, typeHints[k])
 				} else {
 					doc[k] = coerceValueForBson(v, typeHints[k])
 				}
@@ -684,7 +780,7 @@ func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, tabl
 		case "update":
 			filter := bson.M{}
 			for k, v := range c.PrimaryKey {
-				filter[k] = parseID(v)
+				filter[k] = resolveIDFilterValue(v, typeHints[k])
 			}
 			setDoc := bson.M{}
 			for k, v := range c.Changes {
@@ -703,14 +799,37 @@ func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, tabl
 			}
 			if len(updateDoc) > 0 {
 				writeModels = append(writeModels, mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(updateDoc))
+				expectedUpdates++
+			}
+
+		case "replace":
+			filter := bson.M{}
+			for k, v := range c.PrimaryKey {
+				filter[k] = resolveIDFilterValue(v, typeHints[k])
+			}
+			doc := bson.M{}
+			for k, v := range c.Changes {
+				if k == "_id" {
+					continue
+				}
+				if v == nil {
+					doc[k] = nil
+				} else {
+					doc[k] = coerceValueForBson(v, typeHints[k])
+				}
+			}
+			if len(doc) > 0 {
+				writeModels = append(writeModels, mongo.NewReplaceOneModel().SetFilter(filter).SetReplacement(doc))
+				expectedUpdates++
 			}
 
 		case "delete":
 			filter := bson.M{}
 			for k, v := range c.PrimaryKey {
-				filter[k] = parseID(v)
+				filter[k] = resolveIDFilterValue(v, typeHints[k])
 			}
 			writeModels = append(writeModels, mongo.NewDeleteOneModel().SetFilter(filter))
+			expectedDeletes++
 		}
 	}
 
@@ -721,6 +840,12 @@ func (m *MongoDBDriver) ApplyChanges(ctx context.Context, database, schema, tabl
 	res, err := coll.BulkWrite(ctx, writeModels, options.BulkWrite().SetOrdered(true))
 	if err != nil {
 		return 0, fmt.Errorf("failed to apply MongoDB changes: %w", err)
+	}
+	if expectedUpdates > 0 && (res.MatchedCount == 0 || res.MatchedCount < expectedUpdates) {
+		return 0, fmt.Errorf("update matched 0 documents; document may have been deleted or _id type changed")
+	}
+	if expectedDeletes > 0 && (res.DeletedCount == 0 || res.DeletedCount < expectedDeletes) {
+		return 0, fmt.Errorf("delete matched 0 documents; document may have already been deleted")
 	}
 	return res.InsertedCount + res.ModifiedCount + res.DeletedCount + res.UpsertedCount, nil
 }

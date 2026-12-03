@@ -3,6 +3,7 @@ package mssql
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"sort"
@@ -311,12 +312,21 @@ func (m *MSSQLDriver) GetTableStructure(ctx context.Context, database, schema, t
 			c.NUMERIC_SCALE,
 			c.IS_NULLABLE,
 			c.COLUMN_DEFAULT,
-			COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), c.COLUMN_NAME, 'IsIdentity') AS is_identity,
-			CAST(ep.value AS NVARCHAR(MAX)) AS comment
+			COALESCE(CAST(sc.is_identity AS INT), COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), c.COLUMN_NAME, 'IsIdentity')) AS is_identity,
+			CAST(ep.value AS NVARCHAR(MAX)) AS comment,
+			CAST(sc.is_computed AS INT) AS is_computed,
+			cc.definition AS computed_definition,
+			CAST(cc.is_persisted AS INT) AS is_persisted
 		FROM INFORMATION_SCHEMA.COLUMNS c
+		LEFT JOIN sys.columns sc
+			ON sc.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
+			AND sc.name = c.COLUMN_NAME
+		LEFT JOIN sys.computed_columns cc
+			ON cc.object_id = sc.object_id
+			AND cc.column_id = sc.column_id
 		LEFT JOIN sys.extended_properties ep 
 			ON ep.major_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME))
-			AND ep.minor_id = c.ORDINAL_POSITION
+			AND ep.minor_id = COALESCE(sc.column_id, c.ORDINAL_POSITION)
 			AND ep.name = 'MS_Description'
 		WHERE c.TABLE_SCHEMA = @p1 AND c.TABLE_NAME = @p2
 		ORDER BY c.ORDINAL_POSITION;`
@@ -330,10 +340,10 @@ func (m *MSSQLDriver) GetTableStructure(ctx context.Context, database, schema, t
 	for rows.Next() {
 		var colName, dataType, isNullableStr string
 		var charLen sql.NullInt64
-		var numPrec, numScale, isIdentity sql.NullInt64
-		var colDef, comment sql.NullString
+		var numPrec, numScale, isIdentity, isComputed, isPersisted sql.NullInt64
+		var colDef, comment, computedDef sql.NullString
 
-		if err := rows.Scan(&colName, &dataType, &charLen, &numPrec, &numScale, &isNullableStr, &colDef, &isIdentity, &comment); err != nil {
+		if err := rows.Scan(&colName, &dataType, &charLen, &numPrec, &numScale, &isNullableStr, &colDef, &isIdentity, &comment, &isComputed, &computedDef, &isPersisted); err != nil {
 			continue
 		}
 
@@ -368,14 +378,31 @@ func (m *MSSQLDriver) GetTableStructure(ctx context.Context, database, schema, t
 			commentVal = comment.String
 		}
 
+		var columnKind, generationExpr string
+		var isGenerated bool
+		if isComputed.Valid && isComputed.Int64 == 1 {
+			isGenerated = true
+			if isPersisted.Valid && isPersisted.Int64 == 1 {
+				columnKind = "STORED"
+			} else {
+				columnKind = "VIRTUAL"
+			}
+			if computedDef.Valid {
+				generationExpr = computedDef.String
+			}
+		}
+
 		structure.Columns = append(structure.Columns, driver.ColumnMeta{
-			Name:         colName,
-			DataType:     fullType,
-			RawType:      rawType,
-			IsNullable:   isNullable,
-			IsAutoIncr:   isAutoIncr,
-			DefaultValue: defaultValue,
-			Comment:      commentVal,
+			Name:                 colName,
+			DataType:             fullType,
+			RawType:              rawType,
+			IsNullable:           isNullable,
+			IsAutoIncr:           isAutoIncr,
+			DefaultValue:         defaultValue,
+			Comment:              commentVal,
+			ColumnKind:           columnKind,
+			GenerationExpression: generationExpr,
+			IsGenerated:          isGenerated,
 		})
 	}
 
@@ -722,7 +749,7 @@ func (m *MSSQLDriver) Execute(ctx context.Context, req driver.QueryRequest) (*dr
 		return res, err
 	}
 
-	res, err := driver.ExecuteStatementsWithDialect(ctx, conn, req, "mssql")
+	res, err := driver.ExecuteMSSQLBatches(ctx, conn, req)
 	if res != nil && sessionReset {
 		res.SessionReset = true
 	}
@@ -873,6 +900,19 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 
 	prefix := qualifiedName(schema, table)
 
+	// Fetch column types best-effort so hex binary literals and date/time strings
+	// are coerced into driver-native bind values.
+	colTypes := map[string]string{}
+	if st, stErr := m.GetTableStructure(ctx, database, schema, table); stErr == nil && st != nil {
+		for _, col := range st.Columns {
+			colType := col.RawType
+			if colType == "" {
+				colType = col.DataType
+			}
+			colTypes[strings.ToLower(col.Name)] = colType
+		}
+	}
+
 	var totalAffected int64
 	for _, c := range changes {
 		switch c.Type {
@@ -882,9 +922,13 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 			vals := []any{}
 			idx := 1
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceMSSQLBindValue(colTypes[strings.ToLower(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				cols = append(cols, quoteIdent(k))
 				placeholders = append(placeholders, fmt.Sprintf("@p%d", idx))
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 				idx++
 			}
 			var stmt string
@@ -910,8 +954,12 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 			vals := []any{}
 			idx := 1
 			for _, k := range sortedKeys(c.Changes) {
+				coerced, cErr := coerceMSSQLBindValue(colTypes[strings.ToLower(k)], c.Changes[k])
+				if cErr != nil {
+					return 0, fmt.Errorf("column %q: %w", k, cErr)
+				}
 				sets = append(sets, fmt.Sprintf(`%s = @p%d`, quoteIdent(k), idx))
-				vals = append(vals, c.Changes[k])
+				vals = append(vals, coerced)
 				idx++
 			}
 			where := []string{}
@@ -919,8 +967,12 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 				if c.PrimaryKey[k] == nil {
 					where = append(where, fmt.Sprintf(`%s IS NULL`, quoteIdent(k)))
 				} else {
+					coercedPK, cErr := coerceMSSQLBindValue(colTypes[strings.ToLower(k)], c.PrimaryKey[k])
+					if cErr != nil {
+						return 0, fmt.Errorf("primary key %q: %w", k, cErr)
+					}
 					where = append(where, fmt.Sprintf(`%s = @p%d`, quoteIdent(k), idx))
-					vals = append(vals, c.PrimaryKey[k])
+					vals = append(vals, coercedPK)
 					idx++
 				}
 			}
@@ -945,8 +997,12 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 				if c.PrimaryKey[k] == nil {
 					where = append(where, fmt.Sprintf(`%s IS NULL`, quoteIdent(k)))
 				} else {
+					coercedPK, cErr := coerceMSSQLBindValue(colTypes[strings.ToLower(k)], c.PrimaryKey[k])
+					if cErr != nil {
+						return 0, fmt.Errorf("primary key %q: %w", k, cErr)
+					}
 					where = append(where, fmt.Sprintf(`%s = @p%d`, quoteIdent(k), idx))
-					vals = append(vals, c.PrimaryKey[k])
+					vals = append(vals, coercedPK)
 					idx++
 				}
 			}
@@ -967,5 +1023,54 @@ func (m *MSSQLDriver) ApplyChanges(ctx context.Context, database, schema, table 
 		return 0, err
 	}
 	return totalAffected, nil
+}
+
+func coerceMSSQLBindValue(colType string, val any) (any, error) {
+	if val == nil {
+		return nil, nil
+	}
+	s, ok := val.(string)
+	if !ok {
+		return val, nil
+	}
+	baseType := strings.ToLower(strings.TrimSpace(colType))
+	if idx := strings.IndexByte(baseType, '('); idx >= 0 {
+		baseType = strings.TrimSpace(baseType[:idx])
+	}
+	trimmed := strings.TrimSpace(s)
+
+	switch baseType {
+	case "binary", "varbinary", "image":
+		if strings.HasPrefix(trimmed, "0x") || strings.HasPrefix(trimmed, "0X") {
+			b, err := hex.DecodeString(trimmed[2:])
+			if err != nil {
+				return nil, fmt.Errorf("invalid hex literal: %w", err)
+			}
+			return b, nil
+		}
+		return val, nil
+	case "date", "datetime", "datetime2", "smalldatetime", "datetimeoffset":
+		if trimmed == "" {
+			return nil, nil
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05.999999999 -07:00",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02 15:04:05 -07:00",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02T15:04:05",
+			"2006-01-02",
+		} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				return t, nil
+			}
+		}
+	}
+	return val, nil
 }
 

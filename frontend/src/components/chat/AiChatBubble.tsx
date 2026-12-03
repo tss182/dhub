@@ -218,18 +218,25 @@ export const AiChatBubble: React.FC = () => {
   useEffect(() => {
     if (!isOpen || !effectiveConnId) return;
     if (treeDatabases[effectiveConnId]?.length) return;
-    if (effectiveDriver === 'redis') {
-      setTreeDatabases(
-        effectiveConnId,
-        Array.from({ length: 16 }, (_, i) => `db${i}`)
-      );
-      return;
-    }
+    const fallbackRedisDbs = () => {
+      if (effectiveDriver === 'redis') {
+        setTreeDatabases(
+          effectiveConnId,
+          Array.from({ length: 16 }, (_, i) => `db${i}`)
+        );
+      }
+    };
     SchemaService.GetDatabases(effectiveConnId)
       .then((dbs) => {
-        if (dbs && dbs.length > 0) setTreeDatabases(effectiveConnId, dbs);
+        if (dbs && dbs.length > 0) {
+          setTreeDatabases(effectiveConnId, dbs);
+        } else {
+          fallbackRedisDbs();
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        fallbackRedisDbs();
+      });
   }, [isOpen, effectiveConnId, effectiveDriver, treeDatabases, setTreeDatabases]);
 
   // Load objects if missing for selected connection + database

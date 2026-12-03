@@ -26,23 +26,112 @@ export const MongoDocumentModal: React.FC<MongoDocumentModalProps> = ({
 }) => {
   const [docText, setDocText] = useState('{\n  \n}');
   const [isSaving, setIsSaving] = useState(false);
+  const [isLoadingFullDoc, setIsLoadingFullDoc] = useState(false);
+  const [loadDocFailed, setLoadDocFailed] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const buildIdFilterExpr = (rawId: any) => {
+    const idStr = String(rawId);
+    return /^[a-fA-F0-9]{24}$/.test(idStr)
+      ? `{ "_id": ObjectId("${idStr}") }`
+      : JSON.stringify({ _id: rawId });
+  };
 
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
     setErrorMsg(null);
+    setLoadDocFailed(false);
+    setIsLoadingFullDoc(false);
+
     if (mode === 'insert') {
       setDocText('{\n  "name": "",\n  "createdAt": ISODate("2026-01-01T00:00:00Z")\n}');
-    } else if (initialDocument) {
-      const copy = { ...initialDocument };
-      if (mode === 'clone') {
-        delete copy._id;
+      return;
+    }
+
+    if (initialDocument) {
+      // Omit null/undefined grid placeholders so fields belonging only to sibling documents are never injected.
+      const fallbackDoc: Record<string, any> = {};
+      for (const [k, v] of Object.entries(initialDocument)) {
+        if (v === undefined || v === null) continue;
+        if (mode === 'clone' && k === '_id') continue;
+        fallbackDoc[k] = v;
       }
-      setDocText(JSON.stringify(copy, null, 2));
+      setDocText(JSON.stringify(fallbackDoc, null, 2));
+
+      const rawId = initialDocument._id;
+      if (rawId !== undefined && rawId !== null && connectionId && collectionName) {
+        const collRef = `db.getCollection(${JSON.stringify(collectionName)})`;
+        const filterExpr = buildIdFilterExpr(rawId);
+        setIsLoadingFullDoc(true);
+        QueryService.ExecuteQuery({
+          executionId: 'mongo-doc-get-' + Date.now(),
+          connectionId,
+          database,
+          schema: database,
+          sql: `${collRef}.findOne(${filterExpr});`,
+          limit: 1,
+          offset: 0,
+        } as any)
+          .then((res) => {
+            if (cancelled) return;
+            if (res?.error) {
+              if (mode === 'edit') {
+                setLoadDocFailed(true);
+                setErrorMsg(`Failed to load full document (${res.error}); saving disabled to avoid overwriting omitted fields.`);
+              }
+              return;
+            }
+            if (!res?.columns || !res?.rows?.[0]) {
+              if (mode === 'edit') {
+                setLoadDocFailed(true);
+                setErrorMsg('Document not found via findOne; saving disabled to avoid overwriting omitted fields.');
+              }
+              return;
+            }
+            const fullDoc: Record<string, any> = {};
+            const row = res.rows[0];
+            res.columns.forEach((col, idx) => {
+              if (mode === 'clone' && col.name === '_id') return;
+              const val = row[idx];
+              if (val === undefined) return;
+              if (typeof val === 'string') {
+                const dt = (col.dataType || '').toLowerCase();
+                const trimmedVal = val.trim();
+                if (dt === 'object' || dt === 'array' || trimmedVal.startsWith('{') || trimmedVal.startsWith('[')) {
+                  try {
+                    fullDoc[col.name] = JSON.parse(val);
+                    return;
+                  } catch {
+                    // keep string if not valid JSON
+                  }
+                }
+              }
+              fullDoc[col.name] = val;
+            });
+            setDocText(JSON.stringify(fullDoc, null, 2));
+          })
+          .catch((err: any) => {
+            if (cancelled) return;
+            if (mode === 'edit') {
+              setLoadDocFailed(true);
+              setErrorMsg(`Failed to load full document (${err?.message || String(err)}); saving disabled to avoid overwriting omitted fields.`);
+            }
+          })
+          .finally(() => {
+            if (!cancelled) {
+              setIsLoadingFullDoc(false);
+            }
+          });
+      }
     } else {
       setDocText('{\n  \n}');
     }
-  }, [isOpen, mode, initialDocument]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, mode, initialDocument, connectionId, database, collectionName]);
 
   if (!isOpen) return null;
 
@@ -79,14 +168,14 @@ export const MongoDocumentModal: React.FC<MongoDocumentModalProps> = ({
           mql = `${collRef}.insertOne(${trimmed});`;
         }
       } else {
+        if (isLoadingFullDoc || loadDocFailed) {
+          throw new Error('Full document has not loaded yet.');
+        }
         const rawId = initialDocument?._id;
         if (rawId === undefined || rawId === null) {
           throw new Error('Cannot replace document without _id');
         }
-        const idStr = String(rawId);
-        const filterExpr = /^[a-fA-F0-9]{24}$/.test(idStr)
-          ? `{ "_id": ObjectId("${idStr}") }`
-          : JSON.stringify({ _id: rawId });
+        const filterExpr = buildIdFilterExpr(rawId);
         mql = `${collRef}.replaceOne(${filterExpr}, ${trimmed});`;
       }
 
@@ -201,10 +290,14 @@ export const MongoDocumentModal: React.FC<MongoDocumentModalProps> = ({
           <button
             type="button"
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || (mode === 'edit' && (isLoadingFullDoc || loadDocFailed))}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white cursor-pointer"
           >
-            {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            {isSaving || (mode === 'edit' && isLoadingFullDoc) ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Save className="w-3.5 h-3.5" />
+            )}
             {mode === 'edit' ? 'Replace Document' : 'Insert Document'}
           </button>
         </div>

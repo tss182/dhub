@@ -92,10 +92,13 @@ func NewSQLiteDriverWithOptions(filePath string, readOnly bool) (*SQLiteDriver, 
 	}
 
 	isMemory := cleanPath == ":memory:" || strings.HasPrefix(cleanPath, "file::memory:")
-	if !isMemory && !readOnly {
-		dir := filepath.Dir(cleanPath)
-		if dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0755)
+	isFileURI := strings.HasPrefix(cleanPath, "file:")
+	if readOnly && !isMemory && !isFileURI {
+		if _, err := os.Stat(cleanPath); err != nil {
+			if os.IsNotExist(err) {
+				return nil, fmt.Errorf("sqlite database file does not exist: %s", cleanPath)
+			}
+			return nil, fmt.Errorf("sqlite database file %s: %w", cleanPath, err)
 		}
 	}
 
@@ -253,6 +256,9 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 		if err := rows.Scan(&cid, &name, &typeStr, &notnull, &dfltValue, &pk, &hidden); err != nil {
 			continue
 		}
+		if hidden == 1 {
+			continue
+		}
 		dflt := ""
 		if dfltValue != nil {
 			dflt = *dfltValue
@@ -297,17 +303,6 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 					OnUpdate:       onUpdate,
 					OnDelete:       onDelete,
 				})
-			}
-		}
-	}
-
-	// 2b. Detect auto-assigned keys: a single INTEGER PRIMARY KEY is a rowid alias
-	// and gets a value automatically (with or without the AUTOINCREMENT keyword).
-	if len(structure.PrimaryKeys) == 1 {
-		for i := range structure.Columns {
-			c := &structure.Columns[i]
-			if c.IsPrimaryKey && strings.EqualFold(strings.TrimSpace(c.DataType), "INTEGER") {
-				c.IsAutoIncr = true
 			}
 		}
 	}
@@ -377,7 +372,190 @@ func (s *SQLiteDriver) GetTableStructure(ctx context.Context, database, schema, 
 	structure.DDL = ddl
 	structure.CheckConstraints = extractSQLiteCheckConstraints(ddl)
 
+	// 4. Detect AUTOINCREMENT from CREATE TABLE DDL so plain INTEGER PRIMARY KEY is not falsely marked.
+	if len(structure.PrimaryKeys) == 1 && ddl != "" {
+		for i := range structure.Columns {
+			c := &structure.Columns[i]
+			if c.IsPrimaryKey && hasSQLiteAutoIncrement(ddl, c.Name) {
+				c.IsAutoIncr = true
+			}
+		}
+	}
+
 	return structure, nil
+}
+
+// hasSQLiteAutoIncrement reports whether the CREATE TABLE DDL defines colName with the AUTOINCREMENT keyword.
+func hasSQLiteAutoIncrement(ddl, colName string) bool {
+	openIdx := strings.IndexByte(ddl, '(')
+	if openIdx < 0 {
+		return false
+	}
+	for _, item := range splitSQLiteCreateItems(ddl[openIdx+1:]) {
+		name, rest := parseSQLiteLeadingIdent(item)
+		if name == "" || !strings.EqualFold(name, colName) {
+			continue
+		}
+		if containsSQLiteKeyword(rest, "AUTOINCREMENT") {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSQLiteCreateItems splits the body of a CREATE TABLE (...) at top-level commas,
+// stopping at the matching closing parenthesis.
+func splitSQLiteCreateItems(body string) []string {
+	var items []string
+	depth := 1
+	start := 0
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		switch ch {
+		case '\'', '"', '`':
+			i = skipSQLiteQuoted(body, i, ch)
+		case '[':
+			if end := strings.IndexByte(body[i+1:], ']'); end >= 0 {
+				i += end + 1
+			}
+		case '-':
+			if i+1 < len(body) && body[i+1] == '-' {
+				if nl := strings.IndexByte(body[i+2:], '\n'); nl >= 0 {
+					i += nl + 2
+				} else {
+					i = len(body) - 1
+				}
+			}
+		case '/':
+			if i+1 < len(body) && body[i+1] == '*' {
+				if end := strings.Index(body[i+2:], "*/"); end >= 0 {
+					i += end + 3
+				} else {
+					i = len(body) - 1
+				}
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				if item := strings.TrimSpace(body[start:i]); item != "" {
+					items = append(items, item)
+				}
+				return items
+			}
+		case ',':
+			if depth == 1 {
+				if item := strings.TrimSpace(body[start:i]); item != "" {
+					items = append(items, item)
+				}
+				start = i + 1
+			}
+		}
+	}
+	return items
+}
+
+func skipSQLiteQuoted(s string, start int, quote byte) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == quote {
+			if i+1 < len(s) && s[i+1] == quote {
+				i++
+				continue
+			}
+			return i
+		}
+	}
+	return len(s) - 1
+}
+
+func parseSQLiteLeadingIdent(item string) (name, rest string) {
+	s := strings.TrimSpace(item)
+	if s == "" {
+		return "", ""
+	}
+	switch s[0] {
+	case '"', '`':
+		q := s[0]
+		var sb strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == q {
+				if i+1 < len(s) && s[i+1] == q {
+					sb.WriteByte(q)
+					i++
+					continue
+				}
+				return sb.String(), s[i+1:]
+			}
+			sb.WriteByte(s[i])
+		}
+		return "", ""
+	case '[':
+		if end := strings.IndexByte(s[1:], ']'); end >= 0 {
+			return s[1 : 1+end], s[2+end:]
+		}
+		return "", ""
+	default:
+		end := 0
+		for end < len(s) {
+			c := s[end]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+				end++
+				continue
+			}
+			break
+		}
+		if end == 0 {
+			return "", s
+		}
+		return s[:end], s[end:]
+	}
+}
+
+func containsSQLiteKeyword(s, kw string) bool {
+	kwLen := len(kw)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '`':
+			i = skipSQLiteQuoted(s, i, s[i])
+			continue
+		case '[':
+			if end := strings.IndexByte(s[i+1:], ']'); end >= 0 {
+				i += end + 1
+			}
+			continue
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				if nl := strings.IndexByte(s[i+2:], '\n'); nl >= 0 {
+					i += nl + 2
+				} else {
+					return false
+				}
+				continue
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+					i += end + 3
+				} else {
+					return false
+				}
+				continue
+			}
+		}
+		if i+kwLen <= len(s) && strings.EqualFold(s[i:i+kwLen], kw) {
+			prevOK := i == 0 || !isSQLiteIdentChar(s[i-1])
+			nextOK := i+kwLen == len(s) || !isSQLiteIdentChar(s[i+kwLen])
+			if prevOK && nextOK {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSQLiteIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
 }
 
 func extractSQLiteCheckConstraints(ddl string) []driver.CheckConstraintMeta {

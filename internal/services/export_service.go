@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 type ExportRequest struct {
@@ -776,26 +779,39 @@ func (e *ExportService) ExportToFile(req ExportRequest) (*ExportResult, error) {
 			}
 
 		case "json", "ejson":
+			isMongoExport := driverLower == "mongodb" || driverLower == "mongo"
 			for _, row := range res.Rows {
-				clear(jsonObj)
-				for i, val := range row {
-					if i < len(chunkColNames) {
-						if isSchemalessExport {
-							if (driverLower == "elasticsearch" || driverLower == "es") && chunkColNames[i] == "_score" {
-								continue
-							}
-							jsonObj[chunkColNames[i]] = parseJSONIfPossible(val)
-						} else if driverLower == "postgres" && (chunkColTypes[i] == "json" || chunkColTypes[i] == "jsonb") {
-							jsonObj[chunkColNames[i]] = parseJSONIfPossible(val)
-						} else {
-							jsonObj[chunkColNames[i]] = val
-						}
-					}
-				}
 				var raw []byte
 				var err error
 				if format == "ejson" {
-					extBytes, mErr := bson.MarshalExtJSON(jsonObj, false, false)
+					var extTarget any
+					if isMongoExport {
+						bsonDoc := make(bson.M, len(chunkColNames))
+						for i, val := range row {
+							if i < len(chunkColNames) {
+								bsonDoc[chunkColNames[i]] = toMongoExtJSONValue(chunkColNames[i], chunkColTypes[i], val)
+							}
+						}
+						extTarget = bsonDoc
+					} else {
+						clear(jsonObj)
+						for i, val := range row {
+							if i < len(chunkColNames) {
+								if isSchemalessExport {
+									if (driverLower == "elasticsearch" || driverLower == "es") && chunkColNames[i] == "_score" {
+										continue
+									}
+									jsonObj[chunkColNames[i]] = normalizeJSONNumbersForBSON(parseJSONIfPossible(val))
+								} else if driverLower == "postgres" && (chunkColTypes[i] == "json" || chunkColTypes[i] == "jsonb") {
+									jsonObj[chunkColNames[i]] = normalizeJSONNumbersForBSON(parseJSONIfPossible(val))
+								} else {
+									jsonObj[chunkColNames[i]] = val
+								}
+							}
+						}
+						extTarget = jsonObj
+					}
+					extBytes, mErr := bson.MarshalExtJSON(extTarget, true, false)
 					if mErr != nil {
 						return nil, fmt.Errorf("failed to encode Extended JSON export: %w", mErr)
 					}
@@ -806,6 +822,21 @@ func (e *ExportService) ExportToFile(req ExportRequest) (*ExportResult, error) {
 						raw = indentBuf.Bytes()
 					}
 				} else {
+					clear(jsonObj)
+					for i, val := range row {
+						if i < len(chunkColNames) {
+							if isSchemalessExport {
+								if (driverLower == "elasticsearch" || driverLower == "es") && chunkColNames[i] == "_score" {
+									continue
+								}
+								jsonObj[chunkColNames[i]] = parseJSONIfPossible(val)
+							} else if driverLower == "postgres" && (chunkColTypes[i] == "json" || chunkColTypes[i] == "jsonb") {
+								jsonObj[chunkColNames[i]] = parseJSONIfPossible(val)
+							} else {
+								jsonObj[chunkColNames[i]] = val
+							}
+						}
+					}
 					raw, err = json.MarshalIndent(jsonObj, "  ", "  ")
 					if err != nil {
 						return nil, fmt.Errorf("failed to encode JSON export: %w", err)
@@ -1082,7 +1113,43 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 		}
 		return rawItem
 	}
+	mapItemToChanges := func(item map[string]any) map[string]any {
+		if len(req.Mappings) == 0 && isMongoImport {
+			changes := make(map[string]any, len(item))
+			for k, v := range item {
+				changes[k] = v
+			}
+			return changes
+		}
+		changes := make(map[string]any, len(req.Mappings))
+		for _, m := range req.Mappings {
+			if m.TableColumn == "" {
+				continue
+			}
+			if val, ok := item[m.FileColumn]; ok {
+				changes[m.TableColumn] = val
+			}
+		}
+		return changes
+	}
+	appendImportedObject := func(rawItem map[string]any) error {
+		item := normalizeImportedItem(rawItem)
+		changes := mapItemToChanges(item)
+		if len(changes) > 0 {
+			batch = append(batch, driver.RowChange{
+				Type:    "insert",
+				Changes: changes,
+			})
+			if len(batch) >= batchSize {
+				if err := flushBatch(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 
+	isEJSON := strings.EqualFold(req.Format, "ejson") || strings.HasSuffix(strings.ToLower(req.FilePath), ".ejson")
 	isJSONL := strings.EqualFold(req.Format, "jsonl") ||
 		strings.EqualFold(req.Format, "ndjson") ||
 		strings.HasSuffix(strings.ToLower(req.FilePath), ".jsonl") ||
@@ -1098,10 +1165,18 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 				continue
 			}
 			var rawItem map[string]any
-			dec := json.NewDecoder(strings.NewReader(line))
-			dec.UseNumber()
-			if err := dec.Decode(&rawItem); err != nil {
-				return nil, fmt.Errorf("error decoding JSONL record: %w", err)
+			if isMongoImport || isEJSON {
+				var bsonDoc bson.M
+				if err := bson.UnmarshalExtJSON([]byte(line), false, &bsonDoc); err != nil {
+					return nil, fmt.Errorf("error decoding Extended JSONL record: %w", err)
+				}
+				rawItem = map[string]any(bsonDoc)
+			} else {
+				dec := json.NewDecoder(strings.NewReader(line))
+				dec.UseNumber()
+				if err := dec.Decode(&rawItem); err != nil {
+					return nil, fmt.Errorf("error decoding JSONL record: %w", err)
+				}
 			}
 			if actionID, isAction := extractESBulkActionID(rawItem); isAction {
 				pendingBulkID = actionID
@@ -1116,15 +1191,7 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 				pendingBulkID = ""
 				hasPendingBulkID = false
 			}
-			changes := make(map[string]any, len(req.Mappings))
-			for _, m := range req.Mappings {
-				if m.TableColumn == "" {
-					continue
-				}
-				if val, ok := item[m.FileColumn]; ok {
-					changes[m.TableColumn] = val
-				}
-			}
+			changes := mapItemToChanges(item)
 			if len(changes) > 0 {
 				batch = append(batch, driver.RowChange{
 					Type:    "insert",
@@ -1150,6 +1217,61 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 		}, nil
 	}
 
+	if isEJSON {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read Extended JSON file: %w", err)
+		}
+		trimmedData := bytes.TrimSpace(data)
+		if len(trimmedData) > 0 {
+			if trimmedData[0] == '[' {
+				var docs []bson.M
+				if err := bson.UnmarshalExtJSON(trimmedData, false, &docs); err != nil {
+					return nil, fmt.Errorf("error decoding Extended JSON array: %w", err)
+				}
+				for _, doc := range docs {
+					if err := appendImportedObject(map[string]any(doc)); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				var singleDoc bson.M
+				if err := bson.UnmarshalExtJSON(trimmedData, false, &singleDoc); err == nil {
+					if err := appendImportedObject(map[string]any(singleDoc)); err != nil {
+						return nil, err
+					}
+				} else {
+					scanner := bufio.NewScanner(bytes.NewReader(trimmedData))
+					scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
+					for scanner.Scan() {
+						line := strings.TrimSpace(scanner.Text())
+						if line == "" {
+							continue
+						}
+						var lineDoc bson.M
+						if err := bson.UnmarshalExtJSON([]byte(line), false, &lineDoc); err != nil {
+							return nil, fmt.Errorf("error decoding Extended JSON record: %w", err)
+						}
+						if err := appendImportedObject(map[string]any(lineDoc)); err != nil {
+							return nil, err
+						}
+					}
+					if err := scanner.Err(); err != nil {
+						return nil, fmt.Errorf("error reading Extended JSON file: %w", err)
+					}
+				}
+			}
+		}
+		if err := flushBatch(); err != nil {
+			return nil, err
+		}
+		e.emitProgress(opID, "import", "completed", totalImported, fmt.Sprintf("Imported %d rows", totalImported))
+		return &ImportResult{
+			RowsImported: totalImported,
+			ElapsedMs:    time.Since(start).Milliseconds(),
+		}, nil
+	}
+
 	isJSON := strings.EqualFold(req.Format, "json") || strings.HasSuffix(strings.ToLower(req.FilePath), ".json")
 	if isJSON {
 		decoder := json.NewDecoder(f)
@@ -1159,39 +1281,33 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 			return nil, fmt.Errorf("invalid JSON file: %w", err)
 		}
 
-		handleObject := func(rawItem map[string]any) error {
-			item := normalizeImportedItem(rawItem)
-			changes := make(map[string]any, len(req.Mappings))
-			for _, m := range req.Mappings {
-				if m.TableColumn == "" {
-					continue
+		if delim, ok := tok.(json.Delim); ok && delim == '[' {
+			if isMongoImport {
+				if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+					return nil, fmt.Errorf("failed to rewind JSON file: %w", seekErr)
 				}
-				if val, ok := item[m.FileColumn]; ok {
-					changes[m.TableColumn] = val
+				rawBytes, readErr := io.ReadAll(f)
+				if readErr != nil {
+					return nil, fmt.Errorf("failed to read JSON file: %w", readErr)
 				}
-			}
-			if len(changes) > 0 {
-				batch = append(batch, driver.RowChange{
-					Type:    "insert",
-					Changes: changes,
-				})
-				if len(batch) >= batchSize {
-					if err := flushBatch(); err != nil {
-						return err
+				var docs []bson.M
+				if extErr := bson.UnmarshalExtJSON(bytes.TrimSpace(rawBytes), false, &docs); extErr != nil {
+					return nil, fmt.Errorf("error decoding MongoDB JSON array: %w", extErr)
+				}
+				for _, doc := range docs {
+					if err := appendImportedObject(map[string]any(doc)); err != nil {
+						return nil, err
 					}
 				}
-			}
-			return nil
-		}
-
-		if delim, ok := tok.(json.Delim); ok && delim == '[' {
-			for decoder.More() {
-				var item map[string]any
-				if err := decoder.Decode(&item); err != nil {
-					return nil, fmt.Errorf("error decoding JSON record: %w", err)
-				}
-				if err := handleObject(item); err != nil {
-					return nil, err
+			} else {
+				for decoder.More() {
+					var item map[string]any
+					if err := decoder.Decode(&item); err != nil {
+						return nil, fmt.Errorf("error decoding JSON record: %w", err)
+					}
+					if err := appendImportedObject(item); err != nil {
+						return nil, err
+					}
 				}
 			}
 		} else {
@@ -1205,7 +1321,7 @@ func (e *ExportService) ImportFileToTable(req ImportRequest) (*ImportResult, err
 				return nil, fmt.Errorf("error decoding wrapped JSON file: %w", err)
 			}
 			for _, m := range extractWrappedJSONObjects(wrapper, -1) {
-				if err := handleObject(m); err != nil {
+				if err := appendImportedObject(m); err != nil {
 					return nil, err
 				}
 			}
@@ -1525,4 +1641,217 @@ func buildJSONFilePreview(rawList []map[string]any) *FilePreview {
 		Columns: columns,
 		Rows:    previewRows,
 	}
+}
+
+func toMongoExtJSONValue(colName, colType string, val any) any {
+	if val == nil {
+		return nil
+	}
+	switch v := val.(type) {
+	case primitive.ObjectID, primitive.DateTime, primitive.Decimal128, primitive.Binary, primitive.Timestamp, primitive.Regex, int64, int32:
+		return v
+	case time.Time:
+		return primitive.NewDateTimeFromTime(v)
+	case json.Number:
+		switch colType {
+		case "long", "int64":
+			if n, err := v.Int64(); err == nil {
+				return n
+			}
+		case "int", "int32":
+			if n, err := v.Int64(); err == nil {
+				return int32(n)
+			}
+		case "decimal", "decimal128":
+			if dec, err := primitive.ParseDecimal128(v.String()); err == nil {
+				return dec
+			}
+		}
+		return normalizeJSONNumbersForBSON(v)
+	case int:
+		if colType == "long" || colType == "int64" {
+			return int64(v)
+		}
+		if colType == "int" || colType == "int32" {
+			return int32(v)
+		}
+		return v
+	case float64:
+		switch colType {
+		case "long", "int64":
+			return int64(v)
+		case "int", "int32":
+			return int32(v)
+		case "decimal", "decimal128":
+			if dec, err := primitive.ParseDecimal128(strconv.FormatFloat(v, 'f', -1, 64)); err == nil {
+				return dec
+			}
+		}
+		return v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		switch colType {
+		case "objectid":
+			if oid, err := primitive.ObjectIDFromHex(trimmed); err == nil {
+				return oid
+			}
+		case "date", "datetime":
+			if dt, ok := parseMongoDateString(trimmed); ok {
+				return dt
+			}
+		case "decimal", "decimal128":
+			if dec, err := primitive.ParseDecimal128(trimmed); err == nil {
+				return dec
+			}
+		case "long", "int64":
+			if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+				return n
+			}
+		case "int", "int32":
+			if n, err := strconv.ParseInt(trimmed, 10, 32); err == nil {
+				return int32(n)
+			}
+		case "bindata":
+			if bin, ok := parseUUIDStringToBinary(trimmed); ok {
+				return bin
+			}
+			if bin, ok := parseBinDataString(trimmed); ok {
+				return bin
+			}
+		case "timestamp":
+			if ts, ok := parseTimestampString(trimmed); ok {
+				return ts
+			}
+		case "regex":
+			if strings.HasPrefix(trimmed, "/") {
+				if lastSlash := strings.LastIndex(trimmed, "/"); lastSlash > 0 {
+					return primitive.Regex{
+						Pattern: trimmed[1:lastSlash],
+						Options: trimmed[lastSlash+1:],
+					}
+				}
+			}
+		case "mixed", "":
+			if colName == "_id" && len(trimmed) == 24 {
+				if oid, err := primitive.ObjectIDFromHex(trimmed); err == nil {
+					return oid
+				}
+			}
+			if bin, ok := parseUUIDStringToBinary(trimmed); ok {
+				return bin
+			}
+			if bin, ok := parseBinDataString(trimmed); ok {
+				return bin
+			}
+		}
+		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+			var subDoc bson.M
+			if err := bson.UnmarshalExtJSON([]byte(trimmed), false, &subDoc); err == nil {
+				return subDoc
+			}
+		} else if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			var subArr bson.A
+			if err := bson.UnmarshalExtJSON([]byte(trimmed), false, &subArr); err == nil {
+				return subArr
+			}
+		}
+		return v
+	}
+	return normalizeJSONNumbersForBSON(val)
+}
+
+func normalizeJSONNumbersForBSON(val any) any {
+	switch v := val.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
+		return v.String()
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = normalizeJSONNumbersForBSON(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = normalizeJSONNumbersForBSON(item)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func parseMongoDateString(s string) (primitive.DateTime, bool) {
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return primitive.NewDateTimeFromTime(t.UTC()), true
+		}
+	}
+	return 0, false
+}
+
+func parseUUIDStringToBinary(s string) (primitive.Binary, bool) {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return primitive.Binary{}, false
+	}
+	clean := strings.ReplaceAll(s, "-", "")
+	if len(clean) != 32 {
+		return primitive.Binary{}, false
+	}
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) != 16 {
+		return primitive.Binary{}, false
+	}
+	return primitive.Binary{Subtype: 4, Data: b}, true
+}
+
+func parseBinDataString(s string) (primitive.Binary, bool) {
+	if !strings.HasPrefix(s, "BinData(") || !strings.HasSuffix(s, ")") {
+		return primitive.Binary{}, false
+	}
+	inner := s[len("BinData(") : len(s)-1]
+	parts := strings.SplitN(inner, ",", 2)
+	if len(parts) != 2 {
+		return primitive.Binary{}, false
+	}
+	subType, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 8)
+	if err != nil {
+		return primitive.Binary{}, false
+	}
+	b64 := strings.TrimSpace(parts[1])
+	b64 = strings.Trim(b64, `"'`)
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return primitive.Binary{}, false
+	}
+	return primitive.Binary{Subtype: byte(subType), Data: data}, true
+}
+
+func parseTimestampString(s string) (primitive.Timestamp, bool) {
+	if !strings.HasPrefix(s, "Timestamp(") || !strings.HasSuffix(s, ")") {
+		return primitive.Timestamp{}, false
+	}
+	inner := s[len("Timestamp(") : len(s)-1]
+	parts := strings.SplitN(inner, ",", 2)
+	if len(parts) != 2 {
+		return primitive.Timestamp{}, false
+	}
+	tVal, err1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+	iVal, err2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 32)
+	if err1 != nil || err2 != nil {
+		return primitive.Timestamp{}, false
+	}
+	return primitive.Timestamp{T: uint32(tVal), I: uint32(iVal)}, true
 }
